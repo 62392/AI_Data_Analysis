@@ -25,11 +25,12 @@ from config.settings import BASE_DIR, REPORTS_DIR
 from . import analysis_core as core
 from . import doe
 from .common import setup_logging
+from .export import export_report as _export_report
 
 log = logging.getLogger(__name__)
 
 SERVER_NAME = "ai-data-analysis-workbench"
-SERVER_VERSION = "2.1.0"
+SERVER_VERSION = "2.2.0"
 
 USAGE_GUIDE = """\
 # AI 数据分析工作台 MCP 使用指南
@@ -41,6 +42,7 @@ USAGE_GUIDE = """\
 4. `run_analysis(...)` 执行分析，返回 metrics、conclusion、tables、charts、
    interpretation 以及报告路径。
 5. `read_report(run_dir)` 读取中文报告全文；`get_result(run_dir)` 读取结构化 JSON。
+6. `export_report(run_dir, formats=["docx","xlsx","pdf"])` 导出 Word/Excel/PDF。
 
 ## DOE 流程
 1. `generate_doe_design(...)` 生成设计 Excel（含空白「响应」列）。
@@ -355,6 +357,28 @@ def get_result(run_dir: str) -> str:
 
 
 @server.tool(
+    description=(
+        "把一次分析或 DOE 设计的结果导出为 Word（docx）/ Excel（xlsx）/ PDF。"
+        "formats 默认全部；run_dir 为包含 result.json 的报告目录。"
+        "返回各格式的文件路径，并回写到 result.json 的 exports 字段。"
+    )
+)
+def export_report(run_dir: str, formats: list[str] | None = None) -> str:
+    """导出 Word/Excel/PDF 报告。"""
+    try:
+        path = _resolve_run_dir(run_dir)
+        result_file = path / "result.json"
+        if not result_file.exists():
+            raise FileNotFoundError(f"目录中没有 result.json：{path}")
+        data = json.loads(result_file.read_text(encoding="utf-8"))
+        data["run_dir"] = str(path)
+        exports = _export_report(data, formats=formats, run_dir=path)
+        return _ok(run_dir=str(path), exports=exports)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@server.tool(
     description="列出最近的分析/DOE 报告目录（按时间倒序），用于查找之前的结果。"
 )
 def list_recent_runs(limit: int = 10) -> str:
@@ -411,7 +435,8 @@ def analyze_with_natural_language(question: str, file: str, sheet: str = "") -> 
 2. 调用 list_methods 选择最合适的统计方法，注意方法的列数和参数要求；
 3. 调用 run_analysis 执行分析（或 analyze_doe 做 DOE 分析）；
 4. 根据返回的 metrics、conclusion 和 interpretation，用中文回答用户问题；
-5. 需要完整报告时调用 read_report，需要结构化数据时调用 get_result。
+5. 需要完整报告时调用 read_report，需要结构化数据时调用 get_result；
+6. 需要 Word/Excel/PDF 文件时调用 export_report(run_dir, formats=[...])。
 不要编造结果；如果数据不满足方法要求，先说明原因并建议替代方案。
 """
 

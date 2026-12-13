@@ -9,6 +9,7 @@
     python run.py --file 分析报告.xlsx --sheet 原始数据 --column "C1 数据" --method 正态性检验
     python run.py --file 分析报告.xlsx --sheet 原始数据 --column "序号" --column "C1 数据" --method 相关性分析
     python run.py --file 分析报告.xlsx --sheet 原始数据 --column "序号" --column "C1 数据" --method 回归分析 --json
+    python run.py --file 分析报告.xlsx --sheet 原始数据 --column "C1 数据" --method 描述性统计 --export docx --export pdf
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ if str(ROOT) not in sys.path:
 from src import analysis_core as core  # noqa: E402
 from src import doe  # noqa: E402
 from src.common import format_metric_value, setup_logging  # noqa: E402
+from src.export import export_report  # noqa: E402
 from src.interpret import format_interpretation_text  # noqa: E402
 
 
@@ -61,6 +63,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--visible", action="store_true", help="显示 Minitab 窗口（默认隐藏）")
     parser.add_argument("--out-root", default=None, help="报告根目录（默认 reports/）")
+    parser.add_argument(
+        "--export",
+        action="append",
+        default=None,
+        metavar="FORMAT",
+        help="导出格式：docx / xlsx / pdf，可重复传入（例如 --export docx --export pdf）",
+    )
     parser.add_argument(
         "--doe-design",
         action="store_true",
@@ -149,6 +158,8 @@ def _print_human(result: dict) -> None:
         print(interpretation_text)
     for chart in result.get("charts") or []:
         print("图表：" + chart)
+    for fmt, path in (result.get("exports") or {}).items():
+        print(f"导出（{fmt}）：{path}")
     print("报告：" + (result.get("report_md") or ""))
     print("结果 JSON：" + (result.get("result_json") or ""))
 
@@ -161,6 +172,8 @@ def _print_doe(result: dict) -> None:
         print(f"{key}：{value}")
     print("因子：" + "、".join(result.get("factor_names") or []))
     print("运行表 Excel：" + str(result.get("xlsx_path")))
+    for fmt, path in (result.get("exports") or {}).items():
+        print(f"导出（{fmt}）：{path}")
     print("设计说明：" + str(result.get("report_md")))
 
 
@@ -189,6 +202,8 @@ def main(argv=None) -> int:
                 out_root=args.out_root,
                 visible=args.visible,
             )
+            if args.export:
+                result["exports"] = export_report(result, formats=args.export)
             if args.json:
                 print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
             else:
@@ -240,12 +255,14 @@ def main(argv=None) -> int:
             params=_parse_params(args.param),
             interpret=not args.no_interpret,
         )
+        if args.export:
+            result["exports"] = export_report(result, formats=args.export)
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         else:
             _print_human(result)
         return 0
-    except (core.AnalysisError, KeyError, ValueError) as exc:
+    except (core.AnalysisError, KeyError, ValueError, OSError, ImportError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

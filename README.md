@@ -3,6 +3,7 @@
 Python + Minitab + Excel 的本地数据分析工作台。数据来自 Excel，统计计算由
 **Minitab COM** 或 **Python（pandas/scipy）** 执行，图表由 matplotlib 生成，
 每次分析自动生成 **AI 解读与建议**，结果统一落盘为「JSON + Markdown 报告 + 图表」。
+分析和 DOE 设计还可以一键导出 **Word / Excel / PDF** 报告。
 
 > v2 相对 v1 的变化：把原来"一个 600 行的 GUI 里堆所有方法"拆成
 > `mtb_bridge`（只和 Minitab 打交道）+ `methods`（方法注册表）+
@@ -28,6 +29,7 @@ C:\AI_Data_Analysis\
 │  ├─ interpret.py         # AI 解读层：本地规则引擎 + 可选 LLM 增强
 │  ├─ doe.py               # DOE 试验设计生成（Minitab FFDESIGN，输出 Excel 运行表）
 │  ├─ doe_analysis.py      # DOE 数据分析（效应/ANOVA/曲率/失拟 + Pareto/主效应/交互图）
+│  ├─ export.py            # Word / Excel / PDF 报告导出（统一 ReportModel）
 │  ├─ mcp_server.py        # 本地 MCP server：把分析/DOE/报告能力暴露给 Agent
 │  └─ common.py            # 日志、时间戳、数值格式化
 ├─ tests\
@@ -38,6 +40,7 @@ C:\AI_Data_Analysis\
 │  ├─ test_msa.py          # Gage R&R runner 测试（fixture 假桥接）
 │  ├─ test_doe.py          # DOE 设计生成测试（fixture 假桥接）
 │  ├─ test_doe_analysis.py # DOE 数据分析测试（合成数据，不依赖 Minitab）
+│  ├─ test_export.py       # 报告导出测试（docx/xlsx/pdf 内容与图片）
 │  ├─ test_mcp_server.py   # MCP 工具函数 + stdio 协议往返测试
 │  ├─ test_interpret.py    # AI 解读层测试（不调用 LLM）
 │  ├─ check_pipeline.py    # 端到端真机检查（需 Minitab）
@@ -68,7 +71,8 @@ cd C:\AI_Data_Analysis
 双列方法（相关性、回归、t 检验、方差分析）会自动启用"数据列 2"下拉框；单列方法自动禁用。
 带参数的方法（如单样本 t 检验的 μ0）会启用"参数"输入框并带默认值（格式 `key=value`）。
 文本分组列在列下拉框中显示为"分类，N 类"，可直接用于方差分析。
-完成后结果区显示统计量与结论，点「打开报告目录」可看图表和 `report.md`。
+完成后结果区显示统计量与结论，点「打开报告目录」可看图表和 `report.md`；
+点「导出报告」可把当前结果导出为 Word / Excel / PDF（可多选）。
 
 ### 2. 命令行（Agent / 自动化用）
 
@@ -113,6 +117,10 @@ cd C:\AI_Data_Analysis
 :: DOE 数据分析（因子列在前、响应列最后；自动识别编码因子）
 .venv\Scripts\python.exe run.py --file DOE设计.xlsx --sheet DOE设计 --column A --column B --column C --column 响应 --method "DOE 试验分析"
 .venv\Scripts\python.exe run.py --file DOE设计.xlsx --sheet DOE设计 --column A --column B --column C --column 响应 --method "DOE 试验分析" --json
+
+:: 分析或 DOE 设计完成后导出报告（--export 可重复，按需选格式）
+.venv\Scripts\python.exe run.py --file 分析报告.xlsx --sheet 原始数据 --column "序号" --column "C1 数据" --method 相关性分析 --export docx --export pdf
+.venv\Scripts\python.exe run.py --doe-design --factors 3 --reps 2 --center-points 2 --export xlsx --export pdf
 ```
 
 CLI 默认隐藏 Minitab 窗口（`--visible` 可显示）。Minitab 方法每次分析会启动并结束一个
@@ -122,8 +130,9 @@ CLI 默认隐藏 Minitab 窗口（`--visible` 可显示）。Minitab 方法每�
 
 ```
 reports\20261212_230500\
-├─ result.json          # 结构化结果（Agent 直接消费，含 interpretation）
+├─ result.json          # 结构化结果（Agent 直接消费，含 interpretation / exports）
 ├─ report.md            # 中文报告（统计结果 + 结论 + AI 解读 + 图表引用）
+├─ report.docx / .xlsx / .pdf  # 可选：用 --export 或 GUI「导出报告」生成
 ├─ minitab_output.txt   # Minitab 原始输出（仅 Minitab 方法；可追溯）
 └─ charts\
    ├─ describe.png / normality.png / correlation.png / regression.png
@@ -203,6 +212,38 @@ GUI 顶部「生成 DOE 设计」按钮，或 CLI：
 - 无残差自由度（饱和设计）时，Pareto 图改用 Lenth PSE 误差界限，P 值显示为“—”。
 - 输出效应/系数表、ANOVA 表（Type II）、因子编码表、失拟表，并生成 Pareto、
   主效应、交互作用三张图；结论和 AI 解读会指出显著项、曲率与失拟风险。
+
+---
+
+## 报告导出（Word / Excel / PDF）
+
+每次分析或 DOE 设计完成后，可把同一份结果导出为三种格式：
+
+| 格式 | 内容组织 | 适用场景 |
+|---|---|---|
+| Word（.docx） | 标题、分析对象/设计信息、统计结果/设计摘要、详细表格、结论、AI 解读、图表 | 编辑、会签、补充说明 |
+| Excel（.xlsx） | 「概览」「指标」「图表」+ 每张明细表一个 Sheet；原始输出单独一个 Sheet | 数据复核、二次计算 |
+| PDF（.pdf） | 与 Word 同版式，自动嵌入中文字体，带页码 | 归档、打印、对外发送 |
+
+三种入口：
+
+- **GUI**：结果出现后点「导出报告」，勾选格式；
+- **CLI**：`--export docx --export xlsx --export pdf`（可重复，可只选一种）；
+- **MCP**：`export_report(run_dir, formats=["docx", "xlsx", "pdf"])`。
+
+文件写到该次报告的目录：`report.docx` / `report.xlsx` / `report.pdf`，并把路径回写到
+`result.json` 的 `exports` 字段。导出内容与 `report.md` 一致，图表按原图嵌入（不重新计算）。
+
+依赖与字体：
+
+```powershell
+.venv\Scripts\python.exe -m pip install python-docx reportlab
+```
+
+`openpyxl` / `Pillow` 已用于 Excel 读写和图表，无需额外安装。PDF 优先嵌入系统微软雅黑
+（`C:\Windows\Fonts\msyh.ttc` / `msyhbd.ttc`），不可用时回退 reportlab 内置
+`STSong-Light`；`· × ≤ ≥ ± μ σ ² — … →` 等符号已实测可显示。python-docx / reportlab
+只在导出时导入，不影响普通分析和 MCP 启动速度。
 
 ---
 
@@ -291,6 +332,7 @@ Claude Desktop：把 `mcp_config.example.json` 的内容合并到 `claude_deskto
 | `generate_doe_design` | 生成 DOE 设计 Excel |
 | `analyze_doe` | DOE 分析（因子 + 响应） |
 | `read_report` / `get_result` | 读取 Markdown 报告 / result.json |
+| `export_report` | 导出 Word / Excel / PDF，返回文件路径 |
 | `list_recent_runs` | 最近的分析目录 |
 
 所有工具返回 JSON：成功 `{"ok": true, ...}`，失败 `{"ok": false, "error": ...}`。
@@ -420,12 +462,18 @@ GUI 的方法下拉框、数据列启用逻辑、参数输入框和 CLI 的 `--m
     `CoUninitialize()`，CLI 和 MCP 两种调用方式都能正常工作。
     MCP server 的 stdout 专用于协议，日志只能走 stderr / 文件。
 
+12. **报告导出共用 `ReportModel`，重依赖延迟导入。**
+    三种格式从同一个模型取数，避免 Word/Excel/PDF 内容漂移；python-docx / reportlab
+    只在导出函数内部导入，普通分析与 MCP 启动不必加载。PDF 优先嵌入系统微软雅黑，
+    缺失时回退 `STSong-Light`，保证中文和常用统计符号可显示；Excel 的每张表单独一个
+    Sheet，图表嵌入「图表」Sheet，便于复核。
+
 ---
 
 ## 测试
 
 ```bat
-:: 全部单元测试（132 项，秒级，不需要 Minitab；含 SPC 判异、MSA、DOE 设计/分析、MCP、AI 解读）
+:: 全部单元测试（138 项，秒级，不需要 Minitab；含 SPC 判异、MSA、DOE 设计/分析、报告导出、MCP、AI 解读）
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 
 :: 端到端真机检查（会启动 Minitab，约 10–20 秒）
@@ -434,7 +482,7 @@ GUI 的方法下拉框、数据列启用逻辑、参数输入框和 CLI 的 `--m
 :: 重新采集真实输出样本（Minitab 升级后跑一次）
 .venv\Scripts\python.exe tests\capture_fixtures.py
 
-:: GUI 冒烟测试（建窗口、验证双列方法切换，然后销毁）
+:: GUI 冒烟测试（建窗口、验证列切换与导出入口，然后销毁）
 .venv\Scripts\python.exe workbench.py --smoke
 ```
 

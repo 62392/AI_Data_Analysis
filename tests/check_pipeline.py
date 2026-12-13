@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -22,6 +23,7 @@ import pandas as pd  # noqa: E402
 
 from src import analysis_core as core  # noqa: E402
 from src import doe  # noqa: E402
+from src.export import export_report  # noqa: E402
 from src.mtb_bridge import MinitabBridge  # noqa: E402
 
 NORMAL_VALUES = [12, 15, 18, 20, 22, 25, 28, 30, 35, 40]
@@ -265,7 +267,31 @@ def main() -> int:
             "DOE 分析报告包含 ANOVA 与效应表",
         )
 
-        # 10) 异常输入
+        # 10) 报告导出（Word / Excel / PDF）
+        exports = export_report(result, formats=["docx", "xlsx", "pdf"])
+        for fmt in ("docx", "xlsx", "pdf"):
+            export_path = Path(exports[fmt])
+            check(
+                export_path.exists() and export_path.stat().st_size > 5000,
+                f"{fmt.upper()} 报告已导出（{export_path.stat().st_size if export_path.exists() else 0} 字节）",
+            )
+        recorded = json.loads(
+            Path(result["result_json"]).read_text(encoding="utf-8")
+        )
+        check(
+            set(recorded.get("exports", {})) == {"docx", "xlsx", "pdf"},
+            "导出路径已回写 result.json",
+        )
+        design_exports = export_report(design, formats=["docx", "pdf"])
+        check(
+            all(
+                Path(path).exists() and Path(path).stat().st_size > 1000
+                for path in design_exports.values()
+            ),
+            "DOE 设计报告已导出 Word/PDF",
+        )
+
+        # 11) 异常输入
         try:
             core.run_analysis(
                 file=excel,

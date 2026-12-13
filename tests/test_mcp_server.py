@@ -205,6 +205,36 @@ class TestAnalysisTools(unittest.TestCase):
         self.assertFalse(data["ok"])
         self.assertIn("2–15", data["error"])
 
+    def test_export_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            excel = _make_excel(tmp)
+            data = _payload(
+                mcp_server.run_analysis(
+                    file=str(excel),
+                    sheet="Sheet1",
+                    columns=["X", "Y"],
+                    method="相关性分析",
+                    make_charts=False,
+                    out_root=str(Path(tmp) / "reports"),
+                )
+            )
+            self.assertTrue(data["ok"], data)
+            run_dir = data["result"]["run_dir"]
+
+            exported = _payload(
+                mcp_server.export_report(run_dir, ["docx", "pdf"])
+            )
+            self.assertTrue(exported["ok"], exported)
+            self.assertEqual(set(exported["exports"]), {"docx", "pdf"})
+            for path in exported["exports"].values():
+                self.assertTrue(Path(path).is_file())
+                self.assertGreater(Path(path).stat().st_size, 1000)
+
+            saved = json.loads(
+                (Path(run_dir) / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(set(saved["exports"]), {"docx", "pdf"})
+
     def test_list_recent_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -250,6 +280,7 @@ class TestMCPProtocol(unittest.IsolatedAsyncioTestCase):
                                     "analyze_doe",
                                     "read_report",
                                     "get_result",
+                                    "export_report",
                                 }.issubset(names)
                             )
                             run_schema = next(
@@ -281,6 +312,20 @@ class TestMCPProtocol(unittest.IsolatedAsyncioTestCase):
                             self.assertTrue(data["ok"], data)
                             self.assertEqual(data["result"]["method"], "相关性分析")
                             self.assertFalse(response.is_error)
+
+                            export_response = await session.call_tool(
+                                "export_report",
+                                {
+                                    "run_dir": data["result"]["run_dir"],
+                                    "formats": ["docx"],
+                                },
+                            )
+                            exported = json.loads(export_response.content[0].text)
+                            self.assertTrue(exported["ok"], exported)
+                            self.assertTrue(
+                                Path(exported["exports"]["docx"]).is_file()
+                            )
+                            self.assertFalse(export_response.is_error)
 
 
 if __name__ == "__main__":

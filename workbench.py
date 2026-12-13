@@ -33,6 +33,7 @@ from src import analysis_core as core  # noqa: E402
 from src import doe  # noqa: E402
 from src import doe_analysis  # noqa: E402
 from src.common import format_metric_value, setup_logging  # noqa: E402
+from src.export import export_report  # noqa: E402
 from src.interpret import format_interpretation_text  # noqa: E402
 
 APP_TITLE = "AI 自动化数据分析工作台"
@@ -58,10 +59,12 @@ class WorkbenchApp:
         self._df: pd.DataFrame | None = None
         self._column_map: dict[str, int] = {}
         self._last_run_dir: str | None = None
+        self._last_result: dict | None = None
         self._busy = False
         self._queue: queue.Queue | None = None
         self._run_button: ttk.Button | None = None
         self._open_button: ttk.Button | None = None
+        self._export_button: ttk.Button | None = None
         self._text: tk.Text | None = None
 
         self._build()
@@ -71,8 +74,8 @@ class WorkbenchApp:
     # ------------------------------------------------------------------
     def _build(self) -> None:
         self.root.title(APP_TITLE)
-        self.root.geometry("1160x820")
-        self.root.minsize(980, 680)
+        self.root.geometry("1240x840")
+        self.root.minsize(1040, 700)
 
         ttk.Label(
             self.root, text=APP_TITLE, font=("Microsoft YaHei UI", 20, "bold")
@@ -153,6 +156,13 @@ class WorkbenchApp:
             state="disabled",
         )
         self._open_button.grid(row=1, column=7, padx=4, pady=(4, 2))
+        self._export_button = ttk.Button(
+            setting,
+            text="导出报告",
+            command=self.open_export_dialog,
+            state="disabled",
+        )
+        self._export_button.grid(row=1, column=8, padx=4, pady=(4, 2))
 
         ttk.Label(setting, text="参数：").grid(row=2, column=0, padx=4, pady=(2, 4))
         self.param_entry = ttk.Entry(
@@ -175,7 +185,7 @@ class WorkbenchApp:
             wraplength=1000,
         )
         self.method_hint.grid(
-            row=3, column=0, columnspan=8, padx=4, pady=(0, 2), sticky="w"
+            row=3, column=0, columnspan=9, padx=4, pady=(0, 2), sticky="w"
         )
 
         # 3. 数据预览
@@ -476,9 +486,12 @@ class WorkbenchApp:
             )
 
     def _show_result(self, result: dict) -> None:
+        self._last_result = result
         self._last_run_dir = result.get("run_dir")
         if self._open_button is not None and self._last_run_dir:
             self._open_button.configure(state="normal")
+        if self._export_button is not None and self._last_run_dir:
+            self._export_button.configure(state="normal")
 
         input_info = result.get("input", {})
         lines = [
@@ -532,6 +545,12 @@ class WorkbenchApp:
         if self._last_run_dir and os.path.isdir(self._last_run_dir):
             os.startfile(self._last_run_dir)  # noqa: S606 - Windows 平台专用
 
+    def open_export_dialog(self) -> None:
+        if not self._last_result:
+            messagebox.showwarning("提示", "请先完成一次分析或 DOE 设计")
+            return
+        ExportDialog(self)
+
     def open_doe_dialog(self) -> None:
         DoEDesignDialog(self)
 
@@ -542,9 +561,12 @@ class WorkbenchApp:
         DoEAnalysisDialog(self)
 
     def show_doe_result(self, result: dict) -> None:
+        self._last_result = result
         self._last_run_dir = result.get("run_dir")
         if self._open_button is not None and self._last_run_dir:
             self._open_button.configure(state="normal")
+        if self._export_button is not None and self._last_run_dir:
+            self._export_button.configure(state="normal")
         lines = ["=" * 60, "DOE 试验设计已生成", "=" * 60]
         for key, value in (result.get("summary") or {}).items():
             lines.append(f"{key}：{value}")
@@ -584,6 +606,121 @@ class WorkbenchApp:
         self._text.delete("1.0", "end")
         self._text.insert("end", content)
         self._text.configure(state="disabled")
+
+
+class ExportDialog:
+    """报告导出对话框：勾选 Word / Excel / PDF，后台导出到报告目录。"""
+
+    LABELS = {
+        "docx": "Word（.docx）",
+        "xlsx": "Excel（.xlsx）",
+        "pdf": "PDF（.pdf）",
+    }
+
+    def __init__(self, app: WorkbenchApp):
+        self.app = app
+        self._result = None
+        self._button: ttk.Button | None = None
+
+        self.window = tk.Toplevel(app.root)
+        self.window.title("导出报告")
+        self.window.geometry("460x300")
+        self.window.transient(app.root)
+        self.window.grab_set()
+
+        self.format_vars = {
+            fmt: tk.BooleanVar(value=True) for fmt in self.LABELS
+        }
+        self.status_var = tk.StringVar(
+            value="导出到报告目录，文件名 report.docx / report.xlsx / report.pdf。"
+        )
+
+        frame = ttk.Frame(self.window, padding=14)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text="选择导出格式（可多选）：",
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+        for fmt, label in self.LABELS.items():
+            ttk.Checkbutton(
+                frame, text=label, variable=self.format_vars[fmt]
+            ).pack(anchor="w", padx=10, pady=4)
+
+        ttk.Label(
+            frame,
+            textvariable=self.status_var,
+            foreground="#555555",
+            wraplength=420,
+        ).pack(anchor="w", pady=(10, 6))
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", side="bottom", pady=(8, 0))
+        ttk.Button(buttons, text="取消", command=self.window.destroy).pack(
+            side="right", padx=6
+        )
+        self._button = ttk.Button(buttons, text="开始导出", command=self.run)
+        self._button.pack(side="right", padx=6)
+
+    def run(self) -> None:
+        formats = [
+            fmt for fmt, variable in self.format_vars.items() if variable.get()
+        ]
+        if not formats:
+            messagebox.showwarning(
+                "提示", "请至少选择一种导出格式", parent=self.window
+            )
+            return
+        result = self.app._last_result
+        if not result:
+            messagebox.showwarning(
+                "提示", "没有可导出的结果，请先完成一次分析或 DOE 设计",
+                parent=self.window,
+            )
+            return
+        if self._button is not None:
+            self._button.configure(state="disabled")
+        self.status_var.set("正在导出，请稍候...")
+        threading.Thread(
+            target=self._worker, args=(result, formats), daemon=True
+        ).start()
+        self.window.after(200, self._poll)
+
+    def _worker(self, result: dict, formats: list[str]) -> None:
+        try:
+            self._result = ("ok", export_report(result, formats=formats))
+        except Exception as exc:  # noqa: BLE001
+            self._result = ("err", exc)
+
+    def _poll(self) -> None:
+        try:
+            if not self.window.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        if self._result is None:
+            self.window.after(200, self._poll)
+            return
+        kind, payload = self._result
+        if kind == "ok":
+            lines = [
+                f"{fmt.upper()}：{path}" for fmt, path in payload.items()
+            ]
+            self.app.status_var.set("报告导出完成")
+            messagebox.showinfo(
+                "导出完成", "\n".join(lines), parent=self.window
+            )
+            self.window.destroy()
+        else:
+            self._result = None
+            if self._button is not None:
+                self._button.configure(state="normal")
+            self.status_var.set("导出失败，请检查报告目录和依赖。")
+            messagebox.showerror(
+                "导出失败",
+                f"{type(payload).__name__}\n\n{payload}",
+                parent=self.window,
+            )
 
 
 class DoEDesignDialog:
@@ -998,8 +1135,36 @@ def main(argv=None) -> None:
             assert dialog.factor_list.size() >= 2, "DOE 对话框应列出数值列"
             assert dialog.response_var.get(), "DOE 对话框应预选响应列"
             dialog.window.destroy()
+            assert app._export_button is not None, "主界面应有导出按钮"
+            assert str(app._export_button["state"]) == "disabled", (
+                "没有结果时导出按钮应禁用"
+            )
+            app._show_result(
+                {
+                    "method": "描述性统计",
+                    "engine": "Python",
+                    "input": {
+                        "file": str(sample),
+                        "sheet": "Sheet1",
+                        "columns": ["X"],
+                        "n": 4,
+                    },
+                    "metrics": {"均值": 2.5},
+                    "conclusion": "冒烟结果",
+                    "charts": [],
+                    "tables": [],
+                    "interpretation": {},
+                    "run_dir": str(Path(tmp)),
+                }
+            )
+            assert str(app._export_button["state"]) == "normal", (
+                "有结果后导出按钮应启用"
+            )
+            export_dialog = ExportDialog(app)
+            assert export_dialog.window.winfo_exists(), "导出对话框应能打开"
+            export_dialog.window.destroy()
         root.destroy()
-        print("GUI 冒烟测试通过（1/2/3 列、参数、分类列切换）")
+        print("GUI 冒烟测试通过（1/2/3 列、参数、分类列、导出入口）")
         return
 
     root.mainloop()
