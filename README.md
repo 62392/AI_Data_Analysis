@@ -269,6 +269,11 @@ Claude Code（在项目根目录执行，重启会话后用 `/mcp` 查看状态�
 claude mcp add ai-data-analysis -- C:\AI_Data_Analysis\.venv\Scripts\python.exe C:\AI_Data_Analysis\mcp_server.py
 ```
 
+本项目根目录已经提供 `.mcp.json`（服务器名 `ai-data-analysis`），并在
+`~/.claude.json` 的项目 `enabledMcpjsonServers` 中预启用；Claude Code 打开本项目后
+会读取它，重启 Code 会话即可在 MCP 列表中看到。如果客户端提示信任/启用，选择允许。
+修改 Python 解释器或项目路径后，请同步更新 `.mcp.json`。
+
 Claude Desktop：把 `mcp_config.example.json` 的内容合并到 `claude_desktop_config.json`，
 重启客户端。
 
