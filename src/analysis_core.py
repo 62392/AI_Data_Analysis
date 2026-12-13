@@ -77,6 +77,51 @@ def list_columns(file, sheet=None) -> list[dict]:
     return columns
 
 
+def apply_row_filters(df: pd.DataFrame, filters=None) -> pd.DataFrame:
+    """按列序号应用 AND 条件，返回原 DataFrame 的行子集。"""
+    mask = pd.Series(True, index=df.index)
+    for rule in filters or []:
+        try:
+            index = int(rule["column"])
+            operator = str(rule["operator"])
+            value = str(rule.get("value", ""))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AnalysisError(f"无效的数据筛选条件：{rule!r}") from exc
+        if not 0 <= index < df.shape[1]:
+            raise AnalysisError(f"筛选列序号 {index + 1} 超出范围")
+        series = df.iloc[:, index]
+        if operator in ("为空", "非空"):
+            current = series.isna()
+            mask &= current if operator == "为空" else ~current
+            continue
+        if not value:
+            raise AnalysisError(f"筛选条件「{df.columns[index]}」缺少比较值")
+
+        numeric = pd.to_numeric(series, errors="coerce")
+        numeric_value = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
+        use_numeric = numeric.notna().sum() > 0 and pd.notna(numeric_value)
+        left = numeric if use_numeric else series.astype("string")
+        right = float(numeric_value) if use_numeric else value
+        if operator == "等于":
+            current = left == right
+        elif operator == "不等于":
+            current = left != right
+        elif operator == "包含":
+            current = series.astype("string").str.contains(value, regex=False, na=False)
+        elif operator == ">":
+            current = left > right
+        elif operator == ">=":
+            current = left >= right
+        elif operator == "<":
+            current = left < right
+        elif operator == "<=":
+            current = left <= right
+        else:
+            raise AnalysisError(f"不支持的筛选运算符：{operator}")
+        mask &= current.fillna(False)
+    return df.loc[mask].copy()
+
+
 def _resolve_column(df: pd.DataFrame, column) -> int:
     """把列名、0 基序号或 1 基序号统一解析为 0 基列索引。"""
     if isinstance(column, (int, np.integer)) and not isinstance(column, bool):
@@ -100,13 +145,15 @@ def _resolve_column(df: pd.DataFrame, column) -> int:
     )
 
 
-def _extract_columns(file, sheet, columns, kinds=None) -> list[tuple[str, np.ndarray]]:
+def _extract_columns(file, sheet, columns, kinds=None, filters=None) -> list[tuple[str, np.ndarray]]:
     """读取所选列，并按行对齐（多列分析时成对剔除缺失值）。
 
     ``kinds`` 指定每列类型（``"numeric"`` / ``"category"``），默认全部数值。
     分类列保留为字符串数组（用于方差分析的分组列等）。
     """
-    df = read_sheet(file, sheet)
+    df = apply_row_filters(read_sheet(file, sheet), filters)
+    if df.empty:
+        raise AnalysisError("筛选条件没有匹配的数据行")
     indices = []
     names = []
     for column in columns:
@@ -167,6 +214,7 @@ def supported_methods() -> list[dict]:
             "max_columns": spec.max_columns,
             "column_requirement": spec.column_requirement(),
             "description": spec.description,
+            "column_roles": list(spec.column_roles),
             "params": [
                 {
                     "key": key,
@@ -201,6 +249,7 @@ def run_analysis(
     make_charts: bool = True,
     params: dict | None = None,
     interpret: bool = True,
+    row_filters: list[dict] | None = None,
 ) -> dict:
     """执行一次完整分析：读数据 → 调用引擎 → 出图 → 生成报告目录。
 
@@ -256,7 +305,9 @@ def run_analysis(
         labels = "、".join(f"{key}（{required[key]}）" for key in missing)
         raise AnalysisError(f"方法 {spec.label} 缺少必需参数：{labels}")
 
-    resolved = _extract_columns(file, sheet, column_list, spec.column_kinds or None)
+    resolved = _extract_columns(
+        file, sheet, column_list, spec.column_kinds or None, row_filters
+    )
     named_columns: dict[str, np.ndarray] = {}
     for name, values in resolved:
         key = name
@@ -309,6 +360,7 @@ def run_analysis(
             "sheet": str(sheet) if sheet is not None else "",
             "columns": [name for name, _ in resolved],
             "n": int(resolved[0][1].size),
+            "row_filters": list(row_filters or []),
         },
         "alpha": float(alpha),
         "params": method_params,

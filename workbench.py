@@ -57,7 +57,10 @@ class WorkbenchApp:
         self._file: str | None = None
         self._sheet: str | None = None
         self._df: pd.DataFrame | None = None
+        self._scope_df: pd.DataFrame | None = None
+        self._row_filters: list[dict] = []
         self._column_map: dict[str, int] = {}
+        self._role_labels: list[ttk.Label] = []
         self._last_run_dir: str | None = None
         self._last_result: dict | None = None
         self._busy = False
@@ -103,6 +106,10 @@ class WorkbenchApp:
         ttk.Button(
             file_frame, text="DOE 数据分析", command=self.open_doe_analysis_dialog
         ).pack(side="right", padx=6)
+        self._scope_button = ttk.Button(
+            file_frame, text="筛选数据范围", command=self.open_scope_dialog, state="disabled"
+        )
+        self._scope_button.pack(side="right", padx=6)
 
         # 2. 分析设置
         setting = ttk.LabelFrame(main, text="  2. 分析设置  ", padding=10)
@@ -113,15 +120,17 @@ class WorkbenchApp:
         self.sheet_combo.grid(row=0, column=1, padx=4, pady=4)
         self.sheet_combo.bind("<<ComboboxSelected>>", self.load_sheet)
 
-        ttk.Label(setting, text="数据列 1：").grid(row=0, column=2, padx=4, pady=4)
+        self._role_labels = []
+        for text, column in (("数据列 1：", 2), ("数据列 2：", 4), ("数据列 3：", 6)):
+            label = ttk.Label(setting, text=text)
+            label.grid(row=0, column=column, padx=4, pady=4)
+            self._role_labels.append(label)
         self.column_combo = ttk.Combobox(setting, state="readonly", width=20)
         self.column_combo.grid(row=0, column=3, padx=4, pady=4)
 
-        ttk.Label(setting, text="数据列 2：").grid(row=0, column=4, padx=4, pady=4)
         self.column2_combo = ttk.Combobox(setting, state="disabled", width=20)
         self.column2_combo.grid(row=0, column=5, padx=4, pady=4)
 
-        ttk.Label(setting, text="数据列 3：").grid(row=0, column=6, padx=4, pady=4)
         self.column3_combo = ttk.Combobox(setting, state="disabled", width=20)
         self.column3_combo.grid(row=0, column=7, padx=4, pady=4)
 
@@ -247,6 +256,9 @@ class WorkbenchApp:
         self._file = path
         self._sheet = None
         self._df = None
+        self._scope_df = None
+        self._row_filters = []
+        self._scope_button.configure(text="筛选数据范围", state="disabled")
         self.file_var.set("文件：" + os.path.basename(path) + "    " + path)
         self.sheet_combo["values"] = sheets
         if sheets:
@@ -259,6 +271,8 @@ class WorkbenchApp:
         sheet = self.sheet_combo.get()
         if not sheet:
             return
+        if self._sheet is not None and self._sheet != sheet:
+            self._row_filters = []
         try:
             self._df = core.read_sheet(self._file, sheet)
         except core.AnalysisError as exc:
@@ -266,6 +280,8 @@ class WorkbenchApp:
             return
 
         self._sheet = sheet
+        self._scope_df = self._df.copy()
+        self._scope_button.configure(state="normal", text="筛选数据范围")
         self._column_map = {}
         items = []
         for index in range(self._df.shape[1]):
@@ -293,21 +309,47 @@ class WorkbenchApp:
 
         self._load_preview()
         self.status_var.set(
-            f"工作表：{sheet} | 数据行数：{max(0, len(self._df) - 1)} | "
+            f"工作表：{sheet} | 数据行数：{len(self._scope_df)} / {len(self._df)} | "
             f"列数：{self._df.shape[1]}"
         )
+
+    def open_scope_dialog(self) -> None:
+        if self._df is not None:
+            DataScopeDialog(self)
+
+    def _apply_scope(self, filters: list[dict]) -> bool:
+        try:
+            scoped = core.apply_row_filters(self._df, filters)
+        except core.AnalysisError as exc:
+            messagebox.showerror("筛选条件无效", str(exc))
+            return False
+        if scoped.empty:
+            messagebox.showwarning("没有匹配数据", "当前筛选条件没有匹配的数据行。")
+            return False
+        self._row_filters = filters
+        self._scope_df = scoped
+        self._load_preview()
+        self.status_var.set(
+            f"工作表：{self._sheet} | 当前范围：{len(scoped)} / {len(self._df)} 行 | "
+            f"列数：{self._df.shape[1]}"
+        )
+        self._scope_button.configure(
+            text=f"筛选数据范围（{len(scoped)}/{len(self._df)}）"
+        )
+        return True
 
     def _load_preview(self) -> None:
         self.tree.delete(*self.tree.get_children())
         if self._df is None:
             return
-        columns = list(self._df.columns[:PREVIEW_COLUMNS])
+        frame = self._scope_df if self._scope_df is not None else self._df
+        columns = list(frame.columns[:PREVIEW_COLUMNS])
         self.tree["columns"] = [f"c{i}" for i in range(len(columns))]
         for index, name in enumerate(columns):
             key = f"c{index}"
             self.tree.heading(key, text=str(name))
             self.tree.column(key, width=130, anchor="center")
-        for row in self._df.head(PREVIEW_ROWS).itertuples(index=False):
+        for row in frame.head(PREVIEW_ROWS).itertuples(index=False):
             values = ["" if value is None else str(value) for value in row[: len(columns)]]
             self.tree.insert("", "end", values=values)
 
@@ -358,6 +400,13 @@ class WorkbenchApp:
         self.method_hint_var.set(
             f"{spec.description}（引擎：{spec.engine}，需要 {spec.column_requirement()}）"
         )
+        for index, role_label in enumerate(self._role_labels):
+            role = (
+                spec.column_roles[index]
+                if index < len(spec.column_roles)
+                else f"分析列 {index + 1}"
+            )
+            role_label.configure(text=role + "：")
 
     # ------------------------------------------------------------------
     # 分析执行
@@ -442,13 +491,13 @@ class WorkbenchApp:
 
         thread = threading.Thread(
             target=self._worker,
-            args=(columns, method, alpha, visible, method_params, self._queue),
+            args=(columns, method, alpha, visible, method_params, list(self._row_filters), self._queue),
             daemon=True,
         )
         thread.start()
         self.root.after(150, self._poll_queue)
 
-    def _worker(self, columns, method, alpha, visible, method_params, out_queue) -> None:
+    def _worker(self, columns, method, alpha, visible, method_params, row_filters, out_queue) -> None:
         try:
             result = core.run_analysis(
                 file=self._file,
@@ -458,6 +507,7 @@ class WorkbenchApp:
                 alpha=alpha,
                 visible=visible,
                 params=method_params,
+                row_filters=row_filters,
             )
             out_queue.put(("ok", result))
         except Exception as exc:  # noqa: BLE001 - 交给界面展示
@@ -606,6 +656,122 @@ class WorkbenchApp:
         self._text.delete("1.0", "end")
         self._text.insert("end", content)
         self._text.configure(state="disabled")
+
+
+class DataScopeDialog:
+    """数据行筛选器；多个条件按 AND 合并。"""
+
+    OPERATORS = ("等于", "不等于", "包含", ">", ">=", "<", "<=", "为空", "非空")
+
+    def __init__(self, app: WorkbenchApp):
+        self.app = app
+        self.window = tk.Toplevel(app.root)
+        self.window.title("选择分析数据范围")
+        self.window.transient(app.root)
+        self.window.grab_set()
+        self.window.geometry("700x440")
+        self.labels = [
+            f"{index + 1} · {name}" for index, name in enumerate(app._df.columns)
+        ]
+        self.rows = []
+
+        ttk.Label(
+            self.window,
+            text="设置行筛选条件。多个条件同时满足（AND）；不添加条件表示使用全部数据。",
+            wraplength=660,
+        ).pack(fill="x", padx=14, pady=(14, 8))
+        header = ttk.Frame(self.window)
+        header.pack(fill="x", padx=14)
+        for text, width in (("列", 28), ("条件", 12), ("值", 22)):
+            ttk.Label(header, text=text, width=width).pack(side="left", padx=2)
+        self.rules_frame = ttk.Frame(self.window)
+        self.rules_frame.pack(fill="x", padx=14, pady=4)
+        controls = ttk.Frame(self.window)
+        controls.pack(fill="x", padx=14, pady=4)
+        ttk.Button(controls, text="＋ 添加条件", command=self._add_rule).pack(side="left")
+        ttk.Button(controls, text="预览匹配行数", command=self._preview).pack(side="left", padx=8)
+        self.preview_var = tk.StringVar(value=f"当前数据：{len(app._df)} 行")
+        ttk.Label(controls, textvariable=self.preview_var).pack(side="left", padx=8)
+
+        footer = ttk.Frame(self.window)
+        footer.pack(side="bottom", fill="x", padx=14, pady=14)
+        ttk.Button(footer, text="取消", command=self.window.destroy).pack(side="right")
+        ttk.Button(footer, text="应用范围", command=self._apply).pack(side="right", padx=8)
+        ttk.Button(footer, text="清除条件", command=self._clear).pack(side="left")
+
+        for rule in app._row_filters:
+            self._add_rule(rule)
+        if not self.rows:
+            self._add_rule()
+        self._preview()
+
+    def _add_rule(self, rule=None):
+        row = ttk.Frame(self.rules_frame)
+        row.pack(fill="x", pady=2)
+        col_var = tk.StringVar()
+        op_var = tk.StringVar(value="等于")
+        value_var = tk.StringVar()
+        col_combo = ttk.Combobox(row, textvariable=col_var, values=self.labels, state="readonly", width=27)
+        col_combo.pack(side="left", padx=2)
+        op_combo = ttk.Combobox(row, textvariable=op_var, values=self.OPERATORS, state="readonly", width=11)
+        op_combo.pack(side="left", padx=2)
+        value_entry = ttk.Entry(row, textvariable=value_var, width=23)
+        value_entry.pack(side="left", padx=2)
+        row_data = {"frame": row, "column": col_var, "operator": op_var, "value": value_var, "entry": value_entry}
+        self.rows.append(row_data)
+        if rule:
+            index = int(rule.get("column", 0))
+            if 0 <= index < len(self.labels):
+                col_var.set(self.labels[index])
+            op_var.set(rule.get("operator", "等于"))
+            value_var.set(str(rule.get("value", "")))
+        elif self.labels:
+            col_combo.current(0)
+        op_combo.bind("<<ComboboxSelected>>", lambda _event, data=row_data: self._toggle_value(data))
+        ttk.Button(row, text="移除", command=lambda data=row_data: self._remove_rule(data)).pack(side="left", padx=4)
+        self._toggle_value(row_data)
+
+    def _toggle_value(self, row):
+        row["entry"].configure(state="disabled" if row["operator"].get() in ("为空", "非空") else "normal")
+
+    def _remove_rule(self, row):
+        row["frame"].destroy()
+        self.rows.remove(row)
+        self._preview()
+
+    def _read_rules(self):
+        rules = []
+        for row in self.rows:
+            label = row["column"].get()
+            if not label:
+                continue
+            index = self.labels.index(label)
+            rules.append({
+                "column": index,
+                "column_name": str(self.app._df.columns[index]),
+                "operator": row["operator"].get(),
+                "value": row["value"].get().strip(),
+            })
+        return rules
+
+    def _preview(self):
+        try:
+            scoped = core.apply_row_filters(self.app._df, self._read_rules())
+        except core.AnalysisError as exc:
+            self.preview_var.set(str(exc))
+            return
+        self.preview_var.set(f"匹配 {len(scoped)} / {len(self.app._df)} 行")
+
+    def _apply(self):
+        if self.app._apply_scope(self._read_rules()):
+            self.window.destroy()
+            return True
+        return False
+
+    def _clear(self):
+        for row in list(self.rows):
+            self._remove_rule(row)
+        self._preview()
 
 
 class ExportDialog:
@@ -946,6 +1112,8 @@ class DoEAnalysisDialog:
         sheet = self.sheet_var.get()
         try:
             df = core.read_sheet(self.app._file, sheet)
+            if sheet == self.app._sheet:
+                df = core.apply_row_filters(df, self.app._row_filters)
         except core.AnalysisError as exc:
             messagebox.showerror("读取失败", str(exc), parent=self.window)
             return
@@ -984,7 +1152,8 @@ class DoEAnalysisDialog:
         self.response_var.set(response_label)
         self.status_var.set(
             f"工作表 {sheet}：{len(items)} 个数值列，已自动选中 {selected} 个编码因子。"
-            "请确认因子与响应列后开始分析。"
+            + (f" 当前筛选后 {len(df)} 行。" if sheet == self.app._sheet and self.app._row_filters else "")
+            + "请确认因子与响应列后开始分析。"
         )
 
     def run(self) -> None:
@@ -1030,6 +1199,9 @@ class DoEAnalysisDialog:
             "method": "DOE 试验分析",
             "alpha": alpha,
             "visible": self.app.visible_var.get(),
+            "row_filters": (
+                list(self.app._row_filters) if sheet == self.app._sheet else []
+            ),
         }
         threading.Thread(target=self._worker, args=(kwargs,), daemon=True).start()
         self.window.after(200, self._poll)
@@ -1094,9 +1266,22 @@ def main(argv=None) -> None:
             app.sheet_combo["values"] = core.list_sheets(sample)
             app.sheet_combo.current(0)
             app.load_sheet()
+            assert "数据行数：4" in app.status_var.get(), (
+                f"状态栏应显示 4 条数据行，实际：{app.status_var.get()}"
+            )
             app.method_combo.set("相关性分析")
             app._on_method_change()
             assert str(app.column2_combo["state"]) == "readonly", "双列方法应启用第二列"
+            assert "X（解释变量）" in app._role_labels[0].cget("text"), "相关性分析应标出 X 角色"
+            scope_dialog = DataScopeDialog(app)
+            scope_dialog.rows[0]["operator"].set(">")
+            scope_dialog.rows[0]["value"].set("2")
+            scope_dialog._preview()
+            assert "匹配 2 / 4 行" == scope_dialog.preview_var.get(), "筛选预览行数应正确"
+            assert scope_dialog._apply(), "筛选范围应能应用"
+            assert "当前范围：2 / 4 行" in app.status_var.get(), "主界面应显示筛选后范围"
+            app._apply_scope([])
+            scope_dialog.window.destroy()
             app.method_combo.set("描述性统计")
             app._on_method_change()
             assert str(app.column2_combo["state"]) == "disabled", "单列方法应禁用第二列"

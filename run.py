@@ -53,6 +53,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="KEY=VALUE",
         help="方法参数，例如 --param popmean=12.5（可用参数见 --list-methods 输出）",
     )
+    parser.add_argument(
+        "--row-filter",
+        action="append",
+        default=[],
+        help='行筛选 JSON，可重复，例如 --row-filter \'{"column":0,"operator":">=","value":"10"}\'（列序号从 0 开始）',
+    )
     parser.add_argument("--list-methods", action="store_true", help="列出所有分析方法")
     parser.add_argument("--list-sheets", action="store_true", help="列出工作表")
     parser.add_argument("--list-columns", action="store_true", help="列出列及其有效数值个数")
@@ -253,6 +259,7 @@ def main(argv=None) -> int:
             visible=args.visible,
             make_charts=not args.no_charts,
             params=_parse_params(args.param),
+            row_filters=[json.loads(item) for item in args.row_filter],
             interpret=not args.no_interpret,
         )
         if args.export:

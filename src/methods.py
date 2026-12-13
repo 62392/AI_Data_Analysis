@@ -43,6 +43,8 @@ class MethodSpec:
     description: str = ""
     # 列类型：空元组表示全部按数值处理；ANOVA 用 ("numeric", "category")
     column_kinds: tuple[str, ...] = ()
+    # GUI 中列选择框对应的语义角色，顺序与 runner 入参一致。
+    column_roles: tuple[str, ...] = ()
     # 方法参数：(键, 默认值, 中文标签)，CLI 用 --param key=value 传入。
     # 默认值为 None 表示必填；为 NaN 表示可选（不传则不使用）。
     params: tuple[tuple[str, float | None, str], ...] = ()
@@ -1018,6 +1020,7 @@ METHODS: dict[str, MethodSpec] = {
         engine="minitab",
         n_columns=1,
         runner=run_describe,
+        column_roles=("测量值",),
         description="调用 Minitab DESCRIBE，输出 N/N*/均值/标准误/标准差/四分位数/极值，"
         "并生成直方图、箱线图、运行图。",
     ),
@@ -1026,6 +1029,7 @@ METHODS: dict[str, MethodSpec] = {
         engine="minitab",
         n_columns=1,
         runner=run_normality,
+        column_roles=("待检验变量",),
         description="调用 Minitab Anderson-Darling 正态性检验并读取 P 值（兼容 <0.005），"
         "生成直方图+正态拟合、Q-Q 图、箱线图。",
     ),
@@ -1034,6 +1038,7 @@ METHODS: dict[str, MethodSpec] = {
         engine="python",
         n_columns=2,
         runner=run_correlation,
+        column_roles=("X（解释变量）", "Y（响应变量）"),
         description="Python 计算 Pearson / Spearman 相关系数与显著性（第 1 列为 X、第 2 列为 Y），"
         "生成散点+线性拟合图。",
     ),
@@ -1042,6 +1047,7 @@ METHODS: dict[str, MethodSpec] = {
         engine="python",
         n_columns=2,
         runner=run_linear_regression,
+        column_roles=("X（预测变量）", "Y（响应变量）"),
         description="Python（statsmodels OLS）一元线性回归：回归方程、R²、系数显著性，"
         "生成散点+95% 置信带、残差图、残差 Q-Q 图。",
     ),
@@ -1050,6 +1056,7 @@ METHODS: dict[str, MethodSpec] = {
         engine="python",
         n_columns=1,
         runner=run_one_sample_t,
+        column_roles=("样本测量值",),
         params=(("popmean", 0.0, "原假设均值 μ0"),),
         description="样本均值是否显著等于 μ0（默认 μ0=0，可用 --param popmean=... 修改），"
         "输出 t/P、95% 置信区间，生成直方图+参考线。",
@@ -1059,6 +1066,7 @@ METHODS: dict[str, MethodSpec] = {
         engine="python",
         n_columns=2,
         runner=run_two_sample_t,
+        column_roles=("样本组 A", "样本组 B"),
         description="Welch 双样本 t 检验（不假设方差齐）：第 1、2 列分别为两组数据，"
         "输出均值差、t/P、差值置信区间，生成箱线+散点图。",
     ),
@@ -1067,6 +1075,7 @@ METHODS: dict[str, MethodSpec] = {
         engine="python",
         n_columns=2,
         runner=run_paired_t,
+        column_roles=("配对前", "配对后"),
         description="配对 t 检验：第 1 列为处理前、第 2 列为处理后，按行配对，"
         "输出差值均值、t/P、差值置信区间，生成差值分布+配对连线图。",
     ),
@@ -1076,6 +1085,7 @@ METHODS: dict[str, MethodSpec] = {
         n_columns=2,
         runner=run_anova,
         column_kinds=("numeric", "category"),
+        column_roles=("响应变量", "分组变量"),
         description="单因素 ANOVA（长表格式）：第 1 列为数值响应，第 2 列为分组（文本或数字），"
         "输出 F/P、效应量 η²，生成分组箱线+散点图。",
     ),
@@ -1084,6 +1094,7 @@ METHODS: dict[str, MethodSpec] = {
         engine="minitab",
         n_columns=1,
         runner=run_capability,
+        column_roles=("过程测量值",),
         params=(
             ("lsl", float("nan"), "规格下限 LSL（可选）"),
             ("usl", float("nan"), "规格上限 USL（可选）"),
@@ -1098,6 +1109,7 @@ METHODS: dict[str, MethodSpec] = {
         engine="minitab",
         n_columns=1,
         runner=run_xbar_r,
+        column_roles=("过程测量值（按行组成子组）",),
         params=(("subgroup", 5.0, "子组大小"),),
         description="Minitab XRCHART：按连续行划分子组，输出 Xbar 图 / R 图的中心线与控制限、"
         "超限点，生成双面板控制图。",
@@ -1107,6 +1119,7 @@ METHODS: dict[str, MethodSpec] = {
         engine="minitab",
         n_columns=1,
         runner=run_imr,
+        column_roles=("过程测量值",),
         description="Minitab IMRCHART：单值-移动极差控制图，输出 I 图 / MR 图中心线与控制限、"
         "8 条判异规则，生成双面板控制图。",
     ),
@@ -1116,6 +1129,7 @@ METHODS: dict[str, MethodSpec] = {
         n_columns=3,
         runner=run_gage_rr,
         column_kinds=("category", "category", "numeric"),
+        column_roles=("部件", "操作员", "测量值"),
         params=(("studyvar", 6.0, "研究变异倍数"),),
         description="Minitab GAGERR（ANOVA 法）：长表 3 列（部件、操作员、测量值），"
         "输出 %GRR、重复性/再现性、可区分类别数 NDC，生成方差分量/操作员/部件均值三联图。",
@@ -1152,6 +1166,7 @@ def method_infos() -> list[dict]:
             "label": spec.label,
             "engine": spec.engine,
             "n_columns": spec.n_columns,
+            "column_roles": list(spec.column_roles),
             "description": spec.description,
         }
         for spec in METHODS.values()

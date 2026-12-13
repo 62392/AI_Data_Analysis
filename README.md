@@ -67,7 +67,9 @@ cd C:\AI_Data_Analysis
 .venv\Scripts\python.exe ai_workbench.py
 ```
 
-流程：浏览 Excel → 选工作表 → 选数据列 → 选分析方法 → 开始分析。
+流程：浏览 Excel → 选工作表 →（可选）筛选数据行 → 选分析方法与变量角色 → 开始分析。
+「筛选数据范围」支持多个 AND 条件（等于/不等于/包含/比较/空值），可预览命中行数；预览表、分析样本和报告都会使用并记录这个范围。切换工作表或文件会清除筛选条件。
+列选择标签会随分析方法切换为 X/Y、响应/分组、部件/操作员/测量值等语义角色；结果报告也会保留实际使用的筛选条件。
 双列方法（相关性、回归、t 检验、方差分析）会自动启用"数据列 2"下拉框；单列方法自动禁用。
 带参数的方法（如单样本 t 检验的 μ0）会启用"参数"输入框并带默认值（格式 `key=value`）。
 文本分组列在列下拉框中显示为"分类，N 类"，可直接用于方差分析。
@@ -90,6 +92,7 @@ cd C:\AI_Data_Analysis
 
 :: 相关性分析 / 回归分析（Python 引擎，通常 1–2 秒，不启动 Minitab）
 .venv\Scripts\python.exe run.py --file 分析报告.xlsx --sheet 原始数据 --column "序号" --column "C1 数据" --method 相关性分析
+.venv\Scripts\python.exe run.py --file 分析报告.xlsx --sheet 原始数据 --column "序号" --column "C1 数据" --method 相关性分析 --row-filter '{"column":0,"operator":">=","value":"10"}'
 .venv\Scripts\python.exe run.py --file 分析报告.xlsx --sheet 原始数据 --column "序号" --column "C1 数据" --method 回归分析 --json
 
 :: 假设检验（--param 传方法参数，如单样本 μ0）
@@ -475,7 +478,7 @@ GUI 的方法下拉框、数据列启用逻辑、参数输入框和 CLI 的 `--m
 ## 测试
 
 ```bat
-:: 全部单元测试（138 项，秒级，不需要 Minitab；含 SPC 判异、MSA、DOE 设计/分析、报告导出、MCP、AI 解读）
+:: 全部单元测试（141 项，秒级，不需要 Minitab；含数据行筛选、SPC 判异、MSA、DOE 设计/分析、报告导出、MCP、AI 解读）
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 
 :: 端到端真机检查（会启动 Minitab，约 10–20 秒）

@@ -109,6 +109,17 @@ def _analysis_model(result: dict, run_dir: Path) -> ReportModel:
         ("分析引擎", str(result.get("engine", ""))),
         ("显著性水平 α", str(result.get("alpha", ""))),
     ]
+    row_filters = input_info.get("row_filters") or []
+    if row_filters:
+        details = []
+        for rule in row_filters:
+            column = rule.get("column_name") or f"第{int(rule.get('column', 0)) + 1}列"
+            value = rule.get("value")
+            details.append(
+                f"{column} {rule.get('operator', '')}"
+                + (f" {value}" if value not in (None, "") else "")
+            )
+        info.append(("数据筛选（AND）", "；".join(details)))
     params = {
         key: value
         for key, value in (result.get("params") or {}).items()

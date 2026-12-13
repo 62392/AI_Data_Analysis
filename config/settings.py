@@ -7,7 +7,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Minitab COM 标识（已验证 Minitab 22.4）
 MINITAB_PROGID = "Mtb.Application"
-DEFAULT_VISIBLE = True
+DEFAULT_VISIBLE = False
 
 DEFAULT_ALPHA = 0.05
 

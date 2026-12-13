@@ -73,6 +73,17 @@ def render_markdown(result: dict, run_dir: Path) -> str:
         lines.append(f"- 分析列：{'、'.join(str(c) for c in columns)}")
     if input_info.get("n") is not None:
         lines.append(f"- 有效样本量：{input_info['n']}")
+    row_filters = input_info.get("row_filters") or []
+    if row_filters:
+        rendered_filters = []
+        for rule in row_filters:
+            column = rule.get("column_name") or f"第{int(rule.get('column', 0)) + 1}列"
+            value = rule.get("value")
+            rendered_filters.append(
+                f"{column} {rule.get('operator', '')}"
+                + (f" {value}" if value not in (None, "") else "")
+            )
+        lines.append(f"- 数据筛选（AND）：{'；'.join(rendered_filters)}")
     lines.append(f"- 分析引擎：{result.get('engine', '')}")
     lines.append(f"- 显著性水平 α：{result.get('alpha', '')}")
     method_params = result.get("params") or {}

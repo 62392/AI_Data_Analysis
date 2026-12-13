@@ -191,6 +191,7 @@ def list_columns(file: str, sheet: str | None = None) -> str:
     description=(
         "执行一次统计分析。columns 为列名或 1 基序号列表，顺序按方法要求；"
         "params 为方法参数字典（如 {\"lsl\": 44, \"usl\": 56}）。"
+        "row_filters 可传多个行筛选条件（列序号从 0 开始，条件按 AND 合并）。"
         "返回 metrics、conclusion、tables、charts、interpretation 和报告路径。"
         "DOE 分析请优先使用 analyze_doe。"
     )
@@ -202,6 +203,7 @@ def run_analysis(
     method: str = "描述性统计",
     alpha: float = 0.05,
     params: dict[str, float | str] | None = None,
+    row_filters: list[dict] | None = None,
     interpret: bool = True,
     make_charts: bool = True,
     visible: bool = False,
@@ -223,6 +225,7 @@ def run_analysis(
             visible=bool(visible),
             make_charts=bool(make_charts),
             params=params or {},
+            row_filters=row_filters or [],
             interpret=bool(interpret),
         )
         return _ok(result=result)
