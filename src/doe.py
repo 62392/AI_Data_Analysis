@@ -3,7 +3,7 @@
 
 生成 2 水平全因子 / 部分因子设计，随机化运行顺序，输出可直接用于数据采集的
 Excel 设计表（含标准序、运行序、中心点、区组、因子列 + 空白响应列）和
-Markdown 设计说明。分析功能（FFACTORIAL / Python OLS）后续接入。
+Markdown 设计说明。数据采集完成后可用 DOE 分析模块（Python OLS）分析响应。
 """
 from __future__ import annotations
 
@@ -198,7 +198,7 @@ def render_markdown(result: dict, run_dir: Path) -> str:
     )
     lines.append("2. 因子列的 -1 / +1 是编码水平；请按实际工艺参数对应低/高水平执行。")
     lines.append("3. 中心点行（中心点标记为 0）用于检验曲率，请不要跳过。")
-    lines.append("4. 数据采集完成后，可把该 Excel 作为分析输入（DOE 分析功能后续接入）。")
+    lines.append("4. 数据采集完成后，可将该 Excel 直接用于工作台的「DOE 试验分析」。")
     lines.append("")
     lines.append("---")
     lines.append("")

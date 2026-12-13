@@ -161,6 +161,8 @@ reports\20261212_230500\
 | 测量系统分析（Gage R&R） | Minitab（GAGERR） | 3（部件、操作员、测量值） | %GRR、重复性/再现性、NDC + 方差分量/操作员/部件均值三联图 |
 | DOE 试验分析 | Python（statsmodels OLS） | ≥3（2 个以上因子 + 响应） | 效应/系数、ANOVA、曲率与失拟检验、R² + Pareto/主效应/交互作用图 |
 
+Minitab 方法写入数据时，短列通过 `SET` 命令传入；超过 200,000 行的列会流式写入临时文本文件，再由 Minitab `READ` 导入，避免额外复制整列到 Python 列表，命令结束后会清理临时文件。Excel 工作表当前仍整体读入内存。
+
 多列方法会**按行对齐**：任一行缺值则整行剔除（与 Minitab 处理缺失值的方式一致）。
 带参数的方法在 CLI 用 `--param key=value`，GUI 在"参数"输入框中填 `key=value`。
 过程能力分析用 `lsl`/`usl`/`target`/`subgroup` 参数；Xbar-R 用 `subgroup` 参数。

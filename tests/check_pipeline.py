@@ -97,6 +97,20 @@ def main() -> int:
 
         bridge = MinitabBridge(visible=False)
 
+        # 大列走临时文本文件 + READ，验证超过 SET 阈值时确实能写入 Minitab。
+        large_values = np.ones(200_001, dtype=float)
+        large_values[-1] = 3.0
+        bridge.set_column(large_values, column=30)
+        large_stats, _ = bridge.describe(column=30)
+        check(
+            large_stats.get("N") == len(large_values),
+            f"大列文件导入 N={len(large_values)}（实际 {large_stats.get('N')}）",
+        )
+        check(
+            abs(large_stats.get("Mean", float("nan")) - (1 + 2 / len(large_values))) < 1e-8,
+            f"大列文件导入均值正确（实际 {large_stats.get('Mean')}）",
+        )
+
         # 1) 描述性统计
         result = core.run_analysis(
             file=excel,

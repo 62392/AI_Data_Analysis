@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import logging
+import tempfile
+from pathlib import Path
 import os
 import re
 import subprocess
@@ -51,7 +53,7 @@ P_VALUE_RE = re.compile(
     r"(?m)^\s*1\s+(<\s*)?([-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?)\s*$"
 )
 
-# SET 命令一次性写入的行数上限（保守值，超过时建议改为文件导入）
+# SET 命令内嵌写入的行数阈值，超过时改由 READ 从临时文件导入
 MAX_SET_ROWS = 200_000
 
 
@@ -316,14 +318,49 @@ class MinitabBridge:
 
     def set_column(self, values: Iterable[float], column: int = 1) -> None:
         """把一列数值写入 Minitab 的 Cn 列（覆盖原有内容）。"""
+        # SET 会把全部数据内嵌到 COM 命令字符串，数据量大时命令过长且
+        # COM 传输开销显著。大列直接流式写临时文件，避免额外复制整列到
+        # Python list，再由 Minitab READ 导入。
+        try:
+            row_count = len(values)  # numpy/pandas 序列可直接判断大小
+        except TypeError:
+            row_count = None
+
+        if row_count is not None and row_count > MAX_SET_ROWS:
+            path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="ascii", newline="\n", suffix=".dat",
+                    prefix="ai_data_", delete=False,
+                ) as stream:
+                    path = Path(stream.name)
+                    written = 0
+                    for value in values:
+                        stream.write(f"{float(value)!r}\n")
+                        written += 1
+                if not written:
+                    raise BridgeError("没有可写入 Minitab 的数值数据")
+                # READ 的 FILE 子命令由 Minitab 直接读取文本文件，避开
+                # SET 的超长命令限制。临时文件在同步命令返回后即可删除。
+                self.execute(f'READ C{column};\nFILE "{path}".')
+            except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, BridgeError):
+                    raise
+                raise BridgeError(
+                    f"无法通过临时文件导入 {len(numbers)} 行数据："
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+            finally:
+                if path is not None:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        log.warning("清理临时数据文件失败（%s）：%s", path, exc)
+            return
+
         numbers = [float(v) for v in values]
         if not numbers:
             raise BridgeError("没有可写入 Minitab 的数值数据")
-        if len(numbers) > MAX_SET_ROWS:
-            raise BridgeError(
-                f"数据量 {len(numbers)} 行超过 SET 命令安全上限 {MAX_SET_ROWS}，"
-                "建议改为文件导入方式"
-            )
 
         lines = "\n".join(repr(v) for v in numbers)
         self.execute(f"SET C{column}\n{lines}\nEND")
