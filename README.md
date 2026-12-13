@@ -1,0 +1,336 @@
+# AI 数据分析工作台（v2）
+
+Python + Minitab + Excel 的本地数据分析工作台。数据来自 Excel，统计计算由
+**Minitab COM** 或 **Python（pandas/scipy）** 执行，图表由 matplotlib 生成，
+每次分析自动生成 **AI 解读与建议**，结果统一落盘为「JSON + Markdown 报告 + 图表」。
+
+> v2 相对 v1 的变化：把原来"一个 600 行的 GUI 里堆所有方法"拆成
+> `mtb_bridge`（只和 Minitab 打交道）+ `methods`（方法注册表）+
+> `analysis_core`（调度）+ `charts/report`（出图与报告）+
+> `interpret`（AI 解读）+ 可选前端。
+> 新增统计方法只需加一个函数和一行注册，**不用改 GUI**。
+
+---
+
+## 目录结构
+
+```
+C:\AI_Data_Analysis\
+├─ config\
+│  └─ settings.py          # 路径、Minitab ProgID、默认 α 等
+├─ src\
+│  ├─ mtb_bridge.py        # 唯一直接调用 Minitab COM 的模块（含 P 值/描述统计解析器）
+│  ├─ methods.py           # 方法注册表：描述统计、正态性、相关性、回归、t 检验、ANOVA、能力、SPC、MSA
+│  ├─ analysis_core.py     # Excel 读取、列解析（多列按行对齐）、调度、结果落盘
+│  ├─ spc.py               # 控制图 8 条判异规则（Western Electric / Minitab 检验）
+│  ├─ charts.py            # 直方图/箱线/运行图/Q-Q/散点/回归/能力/控制图（中文字体已配置）
+│  ├─ report.py            # result.json + report.md 渲染
+│  ├─ interpret.py         # AI 解读层：本地规则引擎 + 可选 LLM 增强
+│  ├─ doe.py               # DOE 试验设计生成（Minitab FFDESIGN，输出 Excel 运行表）
+│  └─ common.py            # 日志、时间戳、数值格式化
+├─ tests\
+│  ├─ test_parsers.py      # 解析器金标准测试（不依赖 Minitab）
+│  ├─ test_python_methods.py  # 相关性/回归/t 检验/ANOVA（不依赖 Minitab）
+│  ├─ test_minitab_methods.py # 能力/控制图 runner（fixture 假桥接）
+│  ├─ test_spc.py          # 8 条控制图判异规则测试
+│  ├─ test_msa.py          # Gage R&R runner 测试（fixture 假桥接）
+│  ├─ test_doe.py          # DOE 设计生成测试（fixture 假桥接）
+│  ├─ test_interpret.py    # AI 解读层测试（不调用 LLM）
+│  ├─ check_pipeline.py    # 端到端真机检查（需 Minitab）
+│  ├─ capture_fixtures.py  # 从真实 Minitab 采集测试样本
+│  └─ fixtures\            # 真实 Minitab 输出样本
+├─ ai_workbench.py         # 桌面 GUI 入口（兼容旧名字）
+├─ workbench.py            # 桌面 GUI 实现
+├─ run.py                  # 命令行入口（供 Agent / 自动化调用）
+├─ archive\                # v1 旧代码归档（不参与运行）
+├─ input\ output\ reports\ logs\
+└─ 分析报告.xlsx            # 历史示例数据（10 个数值）
+```
+
+---
+
+## 快速开始
+
+### 1. 桌面界面（人用）
+
+```bat
+cd C:\AI_Data_Analysis
+.venv\Scripts\python.exe ai_workbench.py
+```
+
+流程：浏览 Excel → 选工作表 → 选数据列 → 选分析方法 → 开始分析。
+双列方法（相关性、回归、t 检验、方差分析）会自动启用"数据列 2"下拉框；单列方法自动禁用。
+带参数的方法（如单样本 t 检验的 μ0）会启用"参数"输入框并带默认值（格式 `key=value`）。
+文本分组列在列下拉框中显示为"分类，N 类"，可直接用于方差分析。
+完成后结果区显示统计量与结论，点「打开报告目录」可看图表和 `report.md`。
+
+### 2. 命令行（Agent / 自动化用）
+
+```bat
+:: 查看可用方法（含参数说明）
+.venv\Scripts\python.exe run.py --list-methods
+
+:: 查看工作表 / 列
+.venv\Scripts\python.exe run.py --file 分析报告.xlsx --list-sheets
+.venv\Scripts\python.exe run.py --file 分析报告.xlsx --sheet 原始数据 --list-columns
+
+:: 描述性统计 / 正态性检验（Minitab 引擎，各约 6–12 秒）
+.venv\Scripts\python.exe run.py --file 分析报告.xlsx --sheet 原始数据 --column "C1 数据" --method 描述性统计
+.venv\Scripts\python.exe run.py --file 分析报告.xlsx --sheet 原始数据 --column "C1 数据" --method 正态性检验 --json
+
+:: 相关性分析 / 回归分析（Python 引擎，通常 1–2 秒，不启动 Minitab）
+.venv\Scripts\python.exe run.py --file 分析报告.xlsx --sheet 原始数据 --column "序号" --column "C1 数据" --method 相关性分析
+.venv\Scripts\python.exe run.py --file 分析报告.xlsx --sheet 原始数据 --column "序号" --column "C1 数据" --method 回归分析 --json
+
+:: 假设检验（--param 传方法参数，如单样本 μ0）
+.venv\Scripts\python.exe run.py --file 分析报告.xlsx --sheet 原始数据 --column "C1 数据" --method "单样本 t 检验" --param popmean=20
+.venv\Scripts\python.exe run.py --file 分析报告.xlsx --sheet 原始数据 --column "序号" --column "C1 数据" --method "双样本 t 检验"
+.venv\Scripts\python.exe run.py --file 分析报告.xlsx --sheet 原始数据 --column "序号" --column "C1 数据" --method "配对 t 检验"
+
+:: 单因素方差分析（长表：第 1 列数值响应，第 2 列分组/文本）
+.venv\Scripts\python.exe run.py --file 分析报告.xlsx --sheet 原始数据 --column "响应" --column "分组" --method "单因素方差分析"
+
+:: 过程能力分析（Minitab CAPA：规格限/目标值/子组大小用参数传入）
+.venv\Scripts\python.exe run.py --file 我的数据.xlsx --sheet Sheet1 --column "测量值" --method "过程能力分析" --param lsl=44 --param usl=56 --param target=50
+.venv\Scripts\python.exe run.py --file 我的数据.xlsx --sheet Sheet1 --column "测量值" --method "过程能力分析" --param lsl=44 --param usl=56 --param subgroup=5 --json
+
+:: 控制图（Minitab XRCHART / IMRCHART）
+.venv\Scripts\python.exe run.py --file 我的数据.xlsx --sheet Sheet1 --column "测量值" --method "控制图（Xbar-R）" --param subgroup=5
+.venv\Scripts\python.exe run.py --file 我的数据.xlsx --sheet Sheet1 --column "测量值" --method "控制图（I-MR）" --json
+
+:: 测量系统分析（Gage R&R：长表 3 列 = 部件、操作员、测量值）
+.venv\Scripts\python.exe run.py --file 我的数据.xlsx --sheet Sheet1 --column "部件" --column "操作员" --column "测量值" --method "测量系统分析（Gage R&R）"
+
+:: 生成 DOE 试验设计（2 水平全因子/部分因子；不读取 Excel）
+.venv\Scripts\python.exe run.py --doe-design --factors 3 --reps 2 --center-points 2 --randomize-base 123
+```
+
+CLI 默认隐藏 Minitab 窗口（`--visible` 可显示）。Minitab 方法每次分析会启动并结束一个
+独立实例（约 6–12 秒），分析完成后自动清理，不会残留后台进程。每次分析都会生成
+**AI 解读与建议**（默认本地规则引擎；配置后可启用 LLM 增强，见下文「AI 解读层」），
+并落盘到：
+
+```
+reports\20261212_230500\
+├─ result.json          # 结构化结果（Agent 直接消费，含 interpretation）
+├─ report.md            # 中文报告（统计结果 + 结论 + AI 解读 + 图表引用）
+├─ minitab_output.txt   # Minitab 原始输出（仅 Minitab 方法；可追溯）
+└─ charts\
+   ├─ describe.png / normality.png / correlation.png / regression.png
+   ├─ one_sample_t.png / two_sample_t.png / paired_t.png / anova.png
+   ├─ capability.png / xbar_r.png / imr.png / gage_rr.png
+   └─ ...
+```
+
+---
+
+## 当前支持的方法
+
+| 方法 | 引擎 | 需要列数 | 主要输出 |
+|---|---|---|---|
+| 描述性统计 | Minitab（DESCRIBE） | 1 | N/N*/均值/标准误/标准差/四分位数/极值 + 直方图/箱线/运行图 |
+| 正态性检验 | Minitab（Anderson-Darling） | 1 | AD P 值（兼容 `<0.005`）+ 直方图/正态拟合/Q-Q/箱线 |
+| 相关性分析 | Python（scipy） | 2（X, Y） | Pearson r/P、Spearman ρ/P + 散点+拟合图 |
+| 回归分析 | Python（statsmodels OLS） | 2（X, Y） | 回归方程、R²、F/P、系数与显著性 + 拟合/残差/Q-Q |
+| 单样本 t 检验 | Python（scipy） | 1 | t/P、95% CI（μ0 默认 0，参数 `popmean`）+ 直方图 |
+| 双样本 t 检验 | Python（scipy，Welch） | 2（两组） | 均值差、t/P、差值 CI + 箱线+散点 |
+| 配对 t 检验 | Python（scipy） | 2（前/后） | 差值均值、t/P、差值 CI + 差值分布/配对连线 |
+| 单因素方差分析 | Python（scipy） | 2（响应 + 分组） | F/P、效应量 η² + 分组箱线+散点 |
+| 过程能力分析 | Minitab（CAPA） | 1 | Cp/Cpk/Pp/Ppk/Cpm/PPM + 分布/规格限/能力指数图 |
+| 控制图（Xbar-R） | Minitab（XRCHART） | 1 | Xbar/R 中心线与控制限、8 条判异规则 + 双面板控制图 |
+| 控制图（I-MR） | Minitab（IMRCHART） | 1 | I/MR 中心线与控制限、8 条判异规则 + 双面板控制图 |
+| 测量系统分析（Gage R&R） | Minitab（GAGERR） | 3（部件、操作员、测量值） | %GRR、重复性/再现性、NDC + 方差分量/操作员/部件均值三联图 |
+
+多列方法会**按行对齐**：任一行缺值则整行剔除（与 Minitab 处理缺失值的方式一致）。
+带参数的方法在 CLI 用 `--param key=value`，GUI 在"参数"输入框中填 `key=value`。
+过程能力分析用 `lsl`/`usl`/`target`/`subgroup` 参数；Xbar-R 用 `subgroup` 参数。
+
+---
+
+## DOE 试验设计生成
+
+GUI 顶部「生成 DOE 设计」按钮，或 CLI：
+
+```bat
+:: 3 因子全因子 × 2 仿行 + 2 中心点，随机化（种子 123 可复现）
+.venv\Scripts\python.exe run.py --doe-design --factors 3 --reps 2 --center-points 2 --randomize-base 123
+
+:: 4 因子 8 次运行的部分因子设计（分辨度 IV）
+.venv\Scripts\python.exe run.py --doe-design --factors 4 --runs 8 --json
+```
+
+输出到 `reports/<时间戳>/`：
+
+- `doe_design.xlsx`：`DOE设计` Sheet（标准序 / 运行序 / 中心点 / 区组 / 因子列 + 空白响应列，
+  可直接打印后采集数据）；`设计摘要` Sheet
+- `report.md`：设计摘要、因子与编码水平、运行表、使用说明
+- `minitab_output.txt`：Minitab 原始输出（设计摘要 / 别名结构，可追溯）
+
+说明：因子水平默认 -1/+1 编码，可在 Excel 中补实际参数值；`--no-randomize` 保留标准序；
+`--fraction` 选择部分因子的具体分数。DOE **数据分析**（FFACTORIAL / 效应与 ANOVA）
+下一阶段接入。
+
+---
+
+## AI 解读层
+
+每次分析都会在 `result.json` 和 `report.md` 里生成 `interpretation`，包含
+`summary / highlights / advice`（LLM 启用时还有 `llm_text`）：
+
+- **默认：本地规则引擎**（离线、确定、毫秒级）。按方法类型解释关键指标、指出风险、
+  给出建议。例如：能力不足时提示"先查特殊原因再降变异"；相关分析提醒"相关不等于因果"；
+  正态性被拒时建议变换或非参数方法；控制图超限时提示按 5M1E 排查。
+- **可选：LLM 增强**。配置环境变量后，把「方法 + 参数 + 指标 + 结论」的 JSON 发给
+  OpenAI 兼容接口，生成更自然的解读；调用失败自动回退本地规则，不影响分析主流程。
+  未配置时**不会发起任何网络请求**。
+
+PowerShell 配置示例（当前窗口生效；写入用户环境变量可用 `setx`）：
+
+```powershell
+$env:WORKBENCH_LLM_ENABLED  = "1"
+$env:WORKBENCH_LLM_API_KEY  = "sk-..."          # 也可用 DEEPSEEK_API_KEY
+$env:WORKBENCH_LLM_BASE_URL = "https://api.deepseek.com/v1"
+$env:WORKBENCH_LLM_MODEL    = "deepseek-chat"
+```
+
+报告里的效果（节选）：
+
+```markdown
+## AI 解读与建议
+
+过程能力：Cp = 1.01474，Cpk = 0.999521，Pp = 0.97693，Ppk = 0.962279。过程能力不足（Cpk < 1.00）。
+
+**关键要点**
+- 能力等级：过程能力不足（Cpk < 1.00）
+- 预期不良率约 10000 PPM（约 1.00%）
+- Cpm = 0.980895（考虑与目标值偏离）
+
+**建议**
+- 能力不足时先查特殊原因（用控制图确认过程是否受控），再降低普通原因变异。
+- 若 Cp 与 Cpk 差距大，优先把过程均值调整到规格中心；若 Cp 本身偏低，需要降低变异。
+
+*解读来源：本地规则引擎（离线）。*
+```
+
+CLI 加 `--no-interpret` 可关闭解读；`--json` 输出会包含 `interpretation` 字段。
+
+---
+
+## 扩展新分析方法
+
+只需两步（以「卡方拟合优度检验」为例）：
+
+**1. 在 `src/methods.py` 写 runner 并注册：**
+
+```python
+from .common import fmt_num
+
+def run_chi_square_gof(bridge, columns, ctx):
+    name, observed = next(iter(columns.items()))
+    from scipy import stats
+    alpha = float(ctx.get("alpha", 0.05))
+    result = stats.chisquare(observed)          # 默认检验均匀分布
+    return {
+        "metrics": {
+            "样本量 N": int(observed.size),
+            "卡方值": round(float(result.statistic), 6),
+            "P 值": float(result.pvalue),
+        },
+        "conclusion": (
+            f"{name} 的卡方拟合优度检验：χ² = {fmt_num(result.statistic)}，"
+            f"P = {fmt_num(result.pvalue)}（α={alpha}）。"
+        ),
+        "charts": [],       # 需要图就调用 src/charts.py 里的函数
+        "raw": "",
+    }
+
+METHODS["卡方拟合优度检验"] = MethodSpec(
+    label="卡方拟合优度检验", engine="python", n_columns=1,
+    runner=run_chi_square_gof, description="Python 卡方拟合优度检验。",
+)
+```
+
+**2. 需要 Minitab 的方法**把 `engine="minitab"`，并在 `src/mtb_bridge.py` 里加一个
+类似 `describe()` / `normality()` 的封装（用已验证的 `ExecuteCommand` + `Outputs`）。
+
+GUI 的方法下拉框、数据列启用逻辑、参数输入框和 CLI 的 `--method` / `--param`
+会自动适配新方法（`n_columns` 决定需要选几列，`params` 声明参数，
+`column_kinds=("numeric", "category")` 可声明分类分组列），无需改界面代码。
+
+新方法会自动获得一段通用解读（`src/interpret.py` 的 `_generic_rule`）；
+想要更专业的解读，在 `_RULES` 里加一个规则函数即可。
+
+---
+
+## 设计要点与坑
+
+1. **Minitab 文本解析是"唯一可行路径"。**
+   实测 `project.Worksheets.Item(1).Columns` 返回空集合，无法直接读单元格；
+   `PRINT` 输出 + 正则解析是当前稳定的做法。解析器集中在 `mtb_bridge.py`，
+   并用 `tests/fixtures/` 的真实输出做金标准测试，防止 Minitab 升级/换语言后悄悄失效。
+
+2. **P 值可能是 `<0.005` 这种上界。**
+   `parse_p_value` 会保留 `is_upper_bound` 标记，结论逻辑按区间处理：
+   `α=0.05` 时 `<0.005` 可以拒绝；但 `α=0.001` 时不能把 0.005 当成精确值比较。
+
+3. **正态性检验以 Minitab 的 Anderson-Darling 为准。**
+   scipy 的 `anderson` P 值是查表插值，**上限只有 0.15**，不能当真实 P 值用。
+
+4. **Minitab 四分位数口径与 numpy 默认不同。**
+   `DESCRIBE` 对 10 个数据给出 Q1=17.25（n+1 插值法），numpy 默认 `linear` 是 18.5。
+   如需 Python 复现，用 `np.percentile(values, 25, method="weibull")`。
+
+5. **退出时不能弹保存提示（重要）。**
+   实测 Minitab 22.4：项目被修改后直接退出会弹"是否保存项目"的模态框，
+   窗口隐藏时看不见，表现为 COM 调用/Python 退出"卡死"。
+   因此 `MinitabBridge.shutdown()` 会先 `Project.SaveAs()` 到
+   `logs/minitab_auto_<pid>_<随机>.mpx`（每次唯一，避免上一实例锁文件导致
+   "文件已锁定"弹窗；旧文件在下次启动时清理），再 `Quit`；
+   入口脚本另用 `os._exit` 兜底。用户手动打开的 Minitab 不会被保存/关闭
+   （`_spawned_pids` 为空时跳过）。
+
+6. **`.venv` 里的 `mtbpy` 与工作台无关。**
+   `mtbpy` 只用于 Minitab 内嵌 Python；工作台只用 `win32com` 走 COM。
+
+7. **能力分析 / 控制图通过"存储到列"读取结果。**
+   `CAPA` 必须带子组大小参数（`CAPA C1 1;`），否则 Minitab 报"变元太少"；
+   结果用 `CP/CPK/PP/PPK/CPM/PPMT/SDT/SDO` 存储子命令写入 C10-C18，
+   控制图用 `CENLINE/CONLIMITS/PPOINTS` 写入 C20-C27，再 `PRINT` 解析数值表，
+   完全绕开中文本地化报告文本，稳定性远高于正则解析。
+   控制图的 8 条判异规则（Western Electric / Minitab 检验 1–8）由 `src/spc.py`
+   在 Python 侧根据 σ 区域检测，规则可能重叠；报告和 AI 解读会列出触发规则与点号。
+
+8. **自动另存项目必须用唯一文件名。**
+   固定文件名会被上一个还没退出的 Minitab 实例锁定，`SaveAs` 会弹"文件已锁定"
+   对话框并卡住。现在每次用 `logs/minitab_auto_<pid>_<随机>.mpx`，旧文件下次启动清理。
+
+9. **Gage R&R 结果按固定行序读取。**
+   `GAGERR` 用 `SVARCOMP/SSTDEV/SSTUDYVAR/SDISTINCT` 存储到 C10-C15，
+   行顺序与 Minitab 方差分量表一致（合计量具 R&R、重复性、再现性、操作员、
+   部件间、合计变异），最后一行 `SDISTINCT` 只有第一行有值（可区分类别数）。
+   交互作用是否从 ANOVA 表中移除由 Minitab 自动判断，不影响方差分量结果。
+
+---
+
+## 测试
+
+```bat
+:: 全部单元测试（100 项，秒级，不需要 Minitab；含 SPC 判异、MSA、DOE、AI 解读测试）
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+
+:: 端到端真机检查（会启动 Minitab，约 10–20 秒）
+.venv\Scripts\python.exe tests\check_pipeline.py
+
+:: 重新采集真实输出样本（Minitab 升级后跑一次）
+.venv\Scripts\python.exe tests\capture_fixtures.py
+
+:: GUI 冒烟测试（建窗口、验证双列方法切换，然后销毁）
+.venv\Scripts\python.exe workbench.py --smoke
+```
+
+---
+
+## 归档说明
+
+`archive/` 里保留 v1 时代的验证脚本和旧版 GUI（`ai_workbench_v1.py`，含正态性
+检验分支与 P 值修复），仅用于追溯，不参与运行。

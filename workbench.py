@@ -1,0 +1,768 @@
+# -*- coding: utf-8 -*-
+"""AI 数据分析工作台（桌面 GUI）。
+
+职责边界：只做"选文件 → 选列/方法 → 触发分析 → 展示结果"，
+统计计算、Minitab 通信、出图、报告全部在 src/analysis_core.py 中完成。
+新增分析方法时不需要改这个文件（见 src/methods.py 的注册表）。
+
+支持单列方法（描述统计、正态性检验）和双列方法（相关性分析、回归分析）：
+方法需要几列由注册表里的 ``n_columns`` 决定，"第二列"下拉框会自动启用/禁用。
+
+启动：python ai_workbench.py   或   python workbench.py
+"""
+from __future__ import annotations
+
+import logging
+import math
+import os
+import queue
+import re
+import sys
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import pandas as pd  # noqa: E402
+
+from src import analysis_core as core  # noqa: E402
+from src import doe  # noqa: E402
+from src.common import format_metric_value, setup_logging  # noqa: E402
+from src.interpret import format_interpretation_text  # noqa: E402
+
+APP_TITLE = "AI 自动化数据分析工作台"
+PREVIEW_COLUMNS = 8
+PREVIEW_ROWS = 50
+
+
+class WorkbenchApp:
+    """主窗口。所有耗时操作放在后台线程，界面通过队列轮询更新。"""
+
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.file_var = tk.StringVar(value="尚未选择 Excel 文件")
+        self.status_var = tk.StringVar(value="系统状态：等待选择 Excel 文件")
+        self.alpha_var = tk.StringVar(value="0.05")
+        self.visible_var = tk.BooleanVar(value=False)
+        self.method_hint_var = tk.StringVar(value="")
+        self.param_var = tk.StringVar(value="")
+        self.param_hint_var = tk.StringVar(value="")
+
+        self._file: str | None = None
+        self._sheet: str | None = None
+        self._df: pd.DataFrame | None = None
+        self._column_map: dict[str, int] = {}
+        self._last_run_dir: str | None = None
+        self._busy = False
+        self._queue: queue.Queue | None = None
+        self._run_button: ttk.Button | None = None
+        self._open_button: ttk.Button | None = None
+        self._text: tk.Text | None = None
+
+        self._build()
+
+    # ------------------------------------------------------------------
+    # 界面搭建
+    # ------------------------------------------------------------------
+    def _build(self) -> None:
+        self.root.title(APP_TITLE)
+        self.root.geometry("1160x820")
+        self.root.minsize(980, 680)
+
+        ttk.Label(
+            self.root, text=APP_TITLE, font=("Microsoft YaHei UI", 20, "bold")
+        ).pack(pady=(16, 2))
+        ttk.Label(
+            self.root, text="Excel 数据 → Minitab / Python 统计引擎 → 图表与报告",
+            font=("Microsoft YaHei UI", 10),
+        ).pack(pady=(0, 10))
+
+        main = ttk.Frame(self.root, padding=14)
+        main.pack(fill="both", expand=True)
+
+        # 1. 数据文件
+        file_frame = ttk.LabelFrame(main, text="  1. 数据文件  ", padding=10)
+        file_frame.pack(fill="x", pady=5)
+        ttk.Label(file_frame, textvariable=self.file_var, wraplength=920).pack(
+            side="left", padx=6
+        )
+        ttk.Button(file_frame, text="浏览 Excel 文件", command=self.choose_file).pack(
+            side="right", padx=6
+        )
+        ttk.Button(file_frame, text="生成 DOE 设计", command=self.open_doe_dialog).pack(
+            side="right", padx=6
+        )
+
+        # 2. 分析设置
+        setting = ttk.LabelFrame(main, text="  2. 分析设置  ", padding=10)
+        setting.pack(fill="x", pady=5)
+
+        ttk.Label(setting, text="工作表：").grid(row=0, column=0, padx=4, pady=4)
+        self.sheet_combo = ttk.Combobox(setting, state="readonly", width=14)
+        self.sheet_combo.grid(row=0, column=1, padx=4, pady=4)
+        self.sheet_combo.bind("<<ComboboxSelected>>", self.load_sheet)
+
+        ttk.Label(setting, text="数据列 1：").grid(row=0, column=2, padx=4, pady=4)
+        self.column_combo = ttk.Combobox(setting, state="readonly", width=20)
+        self.column_combo.grid(row=0, column=3, padx=4, pady=4)
+
+        ttk.Label(setting, text="数据列 2：").grid(row=0, column=4, padx=4, pady=4)
+        self.column2_combo = ttk.Combobox(setting, state="disabled", width=20)
+        self.column2_combo.grid(row=0, column=5, padx=4, pady=4)
+
+        ttk.Label(setting, text="数据列 3：").grid(row=0, column=6, padx=4, pady=4)
+        self.column3_combo = ttk.Combobox(setting, state="disabled", width=20)
+        self.column3_combo.grid(row=0, column=7, padx=4, pady=4)
+
+        ttk.Label(setting, text="分析方法：").grid(row=1, column=0, padx=4, pady=(4, 2))
+        self.method_combo = ttk.Combobox(
+            setting,
+            state="readonly",
+            width=20,
+            values=[item["label"] for item in core.supported_methods()],
+        )
+        self.method_combo.grid(row=1, column=1, padx=4, pady=(4, 2), sticky="w")
+        self.method_combo.current(0)
+        self.method_combo.bind("<<ComboboxSelected>>", self._on_method_change)
+
+        ttk.Label(setting, text="α：").grid(row=1, column=2, padx=4, pady=(4, 2))
+        ttk.Entry(setting, textvariable=self.alpha_var, width=6).grid(
+            row=1, column=3, padx=4, pady=(4, 2), sticky="w"
+        )
+
+        ttk.Checkbutton(
+            setting, text="显示 Minitab 窗口（调试用）", variable=self.visible_var
+        ).grid(row=1, column=4, columnspan=2, padx=4, pady=(4, 2), sticky="w")
+
+        self._run_button = ttk.Button(
+            setting, text="开始分析", command=self.start_analysis
+        )
+        self._run_button.grid(row=1, column=6, padx=6, pady=(4, 2))
+        self._open_button = ttk.Button(
+            setting,
+            text="打开报告目录",
+            command=self.open_report_dir,
+            state="disabled",
+        )
+        self._open_button.grid(row=1, column=7, padx=4, pady=(4, 2))
+
+        ttk.Label(setting, text="参数：").grid(row=2, column=0, padx=4, pady=(2, 4))
+        self.param_entry = ttk.Entry(
+            setting, textvariable=self.param_var, width=34, state="disabled"
+        )
+        self.param_entry.grid(
+            row=2, column=1, columnspan=4, padx=4, pady=(2, 4), sticky="w"
+        )
+        ttk.Label(
+            setting,
+            textvariable=self.param_hint_var,
+            foreground="#777777",
+            wraplength=520,
+        ).grid(row=2, column=5, columnspan=3, padx=4, pady=(2, 4), sticky="w")
+
+        self.method_hint = ttk.Label(
+            setting,
+            textvariable=self.method_hint_var,
+            foreground="#555555",
+            wraplength=1000,
+        )
+        self.method_hint.grid(
+            row=3, column=0, columnspan=8, padx=4, pady=(0, 2), sticky="w"
+        )
+
+        # 3. 数据预览
+        preview = ttk.LabelFrame(
+            main, text=f"  3. 数据预览（前 {PREVIEW_ROWS} 行）  ", padding=8
+        )
+        preview.pack(fill="both", expand=True, pady=5)
+        tree_frame = ttk.Frame(preview)
+        tree_frame.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(tree_frame, columns=(), show="headings", height=8)
+        y_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=y_scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        y_scroll.pack(side="right", fill="y")
+
+        # 4. 分析结果
+        result_frame = ttk.LabelFrame(main, text="  4. 分析结果  ", padding=8)
+        result_frame.pack(fill="both", expand=True, pady=5)
+        text_frame = ttk.Frame(result_frame)
+        text_frame.pack(fill="both", expand=True)
+        self._text = tk.Text(
+            text_frame,
+            height=14,
+            font=("Microsoft YaHei UI", 10),
+            wrap="word",
+            state="disabled",
+        )
+        text_scroll = ttk.Scrollbar(
+            text_frame, orient="vertical", command=self._text.yview
+        )
+        self._text.configure(yscrollcommand=text_scroll.set)
+        self._text.pack(side="left", fill="both", expand=True)
+        text_scroll.pack(side="right", fill="y")
+        self._set_text("等待执行分析任务...")
+
+        # 状态栏
+        ttk.Label(
+            self.root, textvariable=self.status_var, relief="sunken", anchor="w"
+        ).pack(side="bottom", fill="x")
+
+        self._on_method_change()
+
+    # ------------------------------------------------------------------
+    # 数据加载
+    # ------------------------------------------------------------------
+    def choose_file(self) -> None:
+        path = filedialog.askopenfilename(
+            title="选择 Excel 文件",
+            filetypes=[("Excel 文件", "*.xlsx *.xlsm"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            sheets = core.list_sheets(path)
+        except core.AnalysisError as exc:
+            messagebox.showerror("读取失败", str(exc))
+            return
+
+        self._file = path
+        self._sheet = None
+        self._df = None
+        self.file_var.set("文件：" + os.path.basename(path) + "    " + path)
+        self.sheet_combo["values"] = sheets
+        if sheets:
+            self.sheet_combo.current(0)
+        self.load_sheet()
+
+    def load_sheet(self, event=None) -> None:
+        if not self._file:
+            return
+        sheet = self.sheet_combo.get()
+        if not sheet:
+            return
+        try:
+            self._df = core.read_sheet(self._file, sheet)
+        except core.AnalysisError as exc:
+            messagebox.showerror("读取失败", str(exc))
+            return
+
+        self._sheet = sheet
+        self._column_map = {}
+        items = []
+        for index in range(self._df.shape[1]):
+            series = self._df.iloc[:, index]
+            numeric = pd.to_numeric(series, errors="coerce")
+            valid = int(numeric.notna().sum())
+            name = str(self._df.columns[index])
+            if valid > 0:
+                label = f"{index + 1} - {name}（有效数值 {valid}）"
+            elif series.notna().any():
+                categories = int(series.dropna().astype(str).nunique())
+                label = f"{index + 1} - {name}（分类，{categories} 类）"
+            else:
+                label = f"{index + 1} - {name}（空列）"
+            items.append(label)
+            self._column_map[label] = index
+
+        self.column_combo["values"] = items
+        self.column2_combo["values"] = items
+        self.column3_combo["values"] = items
+        if items:
+            self.column_combo.current(0)
+            self.column2_combo.current(1 if len(items) > 1 else 0)
+            self.column3_combo.current(2 if len(items) > 2 else 0)
+
+        self._load_preview()
+        self.status_var.set(
+            f"工作表：{sheet} | 数据行数：{max(0, len(self._df) - 1)} | "
+            f"列数：{self._df.shape[1]}"
+        )
+
+    def _load_preview(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        if self._df is None:
+            return
+        columns = list(self._df.columns[:PREVIEW_COLUMNS])
+        self.tree["columns"] = [f"c{i}" for i in range(len(columns))]
+        for index, name in enumerate(columns):
+            key = f"c{index}"
+            self.tree.heading(key, text=str(name))
+            self.tree.column(key, width=130, anchor="center")
+        for row in self._df.head(PREVIEW_ROWS).itertuples(index=False):
+            values = ["" if value is None else str(value) for value in row[: len(columns)]]
+            self.tree.insert("", "end", values=values)
+
+    def _on_method_change(self, event=None) -> None:
+        label = self.method_combo.get()
+        try:
+            spec = core.get_method(label)
+        except KeyError:
+            return
+        if spec.n_columns >= 2:
+            self.column2_combo.configure(state="readonly")
+        else:
+            self.column2_combo.configure(state="disabled")
+        if spec.n_columns >= 3:
+            self.column3_combo.configure(state="readonly")
+        else:
+            self.column3_combo.configure(state="disabled")
+
+        if spec.params:
+            self.param_entry.configure(state="normal")
+            hint_parts = []
+            default_parts = []
+            for key, default, text in spec.params:
+                if default is None or (
+                    isinstance(default, float) and math.isnan(default)
+                ):
+                    kind = "必填" if default is None else "可选"
+                    hint_parts.append(f"{key}（{kind}）")
+                    default_parts.append(f"{key}=")
+                else:
+                    hint_parts.append(f"{key}={default:g}（{text}）")
+                    default_parts.append(f"{key}={default:g}")
+            self.param_hint_var.set("参数格式 key=value：" + "、".join(hint_parts))
+            if not self.param_var.get().strip():
+                self.param_var.set(", ".join(default_parts))
+        else:
+            self.param_entry.configure(state="disabled")
+            self.param_var.set("")
+            self.param_hint_var.set("（该方法无需额外参数）")
+
+        self.method_hint_var.set(
+            f"{spec.description}（引擎：{spec.engine}，需要 {spec.n_columns} 列）"
+        )
+
+    # ------------------------------------------------------------------
+    # 分析执行
+    # ------------------------------------------------------------------
+    def start_analysis(self) -> None:
+        if self._busy:
+            return
+        if not self._file or not self._sheet:
+            messagebox.showwarning("提示", "请先选择 Excel 文件和工作表")
+            return
+
+        label = self.column_combo.get()
+        if label not in self._column_map:
+            messagebox.showwarning("提示", "请选择分析数据列")
+            return
+
+        try:
+            alpha = float(self.alpha_var.get())
+        except ValueError:
+            messagebox.showwarning("提示", "显著性水平 α 必须是数字，例如 0.05")
+            return
+        if not 0.0 < alpha < 1.0:
+            messagebox.showwarning("提示", "显著性水平 α 必须在 0 和 1 之间")
+            return
+
+        method = self.method_combo.get()
+        try:
+            spec = core.get_method(method)
+        except KeyError as exc:
+            messagebox.showerror("提示", str(exc))
+            return
+
+        combos = [self.column_combo, self.column2_combo, self.column3_combo]
+        columns = []
+        for position in range(spec.n_columns):
+            column_label = combos[position].get()
+            if column_label not in self._column_map:
+                messagebox.showwarning(
+                    "提示",
+                    f"该方法需要 {spec.n_columns} 列数据，请选择数据列 {position + 1}",
+                )
+                return
+            index = self._column_map[column_label]
+            if index in columns:
+                messagebox.showwarning("提示", "所选的数据列不能重复")
+                return
+            columns.append(index)
+
+        # 解析方法参数（key=value，逗号/空格分隔）
+        method_params = {}
+        if spec.params:
+            raw = self.param_var.get().strip()
+            for part in re.split(r"[,，\s]+", raw):
+                if not part:
+                    continue
+                if "=" not in part:
+                    messagebox.showwarning(
+                        "提示", f"参数格式应为 key=value，收到：{part}"
+                    )
+                    return
+                key, value = part.split("=", 1)
+                if value.strip() == "":
+                    continue
+                try:
+                    method_params[key.strip()] = float(value)
+                except ValueError:
+                    messagebox.showwarning(
+                        "提示", f"参数 {key.strip()} 的值必须是数字，收到：{value}"
+                    )
+                    return
+
+        visible = self.visible_var.get()
+        self._busy = True
+        if self._run_button is not None:
+            self._run_button.configure(state="disabled")
+        self.status_var.set("正在执行分析，请稍候...")
+        self._queue = queue.Queue()
+
+        thread = threading.Thread(
+            target=self._worker,
+            args=(columns, method, alpha, visible, method_params, self._queue),
+            daemon=True,
+        )
+        thread.start()
+        self.root.after(150, self._poll_queue)
+
+    def _worker(self, columns, method, alpha, visible, method_params, out_queue) -> None:
+        try:
+            result = core.run_analysis(
+                file=self._file,
+                sheet=self._sheet,
+                columns=columns,
+                method=method,
+                alpha=alpha,
+                visible=visible,
+                params=method_params,
+            )
+            out_queue.put(("ok", result))
+        except Exception as exc:  # noqa: BLE001 - 交给界面展示
+            out_queue.put(("err", exc))
+
+    def _poll_queue(self) -> None:
+        if self._queue is None:
+            return
+        try:
+            kind, payload = self._queue.get_nowait()
+        except queue.Empty:
+            self.root.after(150, self._poll_queue)
+            return
+
+        self._busy = False
+        if self._run_button is not None:
+            self._run_button.configure(state="normal")
+
+        if kind == "ok":
+            self._show_result(payload)
+            self.status_var.set("分析完成")
+        else:
+            self.status_var.set("分析失败")
+            messagebox.showerror(
+                "分析失败", f"{type(payload).__name__}\n\n{payload}"
+            )
+
+    def _show_result(self, result: dict) -> None:
+        self._last_run_dir = result.get("run_dir")
+        if self._open_button is not None and self._last_run_dir:
+            self._open_button.configure(state="normal")
+
+        input_info = result.get("input", {})
+        lines = [
+            "=" * 60,
+            f"分析完成：{result.get('method')}（{result.get('engine')}）",
+            "=" * 60,
+            f"文件：{input_info.get('file')}",
+            f"工作表：{input_info.get('sheet')}",
+            f"分析列：{'、'.join(map(str, input_info.get('columns', [])))}",
+            f"有效样本量：{input_info.get('n')}",
+            f"耗时：{result.get('duration_sec')} 秒",
+        ]
+        method_params = result.get("params") or {}
+        shown_params = {
+            key: value for key, value in method_params.items() if value is not None
+        }
+        if shown_params:
+            lines.append(
+                "方法参数："
+                + "、".join(f"{key}={value:g}" for key, value in shown_params.items())
+            )
+        lines += [
+            "",
+            "---------- 统计结果 ----------",
+        ]
+        for name, value in (result.get("metrics") or {}).items():
+            lines.append(f"{name}：{format_metric_value(value)}")
+
+        lines += ["", "---------- 结论 ----------", str(result.get("conclusion") or "")]
+
+        interpretation_text = format_interpretation_text(
+            result.get("interpretation") or {}
+        )
+        if interpretation_text:
+            lines += [
+                "",
+                "---------- AI 解读与建议 ----------",
+                interpretation_text,
+            ]
+
+        charts = result.get("charts") or []
+        if charts:
+            lines += ["", "---------- 图表 ----------"]
+            lines += [str(chart) for chart in charts]
+
+        if result.get("report_md"):
+            lines += ["", "---------- 报告 ----------", str(result["report_md"])]
+        self._set_text("\n".join(lines))
+
+    def open_report_dir(self) -> None:
+        if self._last_run_dir and os.path.isdir(self._last_run_dir):
+            os.startfile(self._last_run_dir)  # noqa: S606 - Windows 平台专用
+
+    def open_doe_dialog(self) -> None:
+        DoEDesignDialog(self)
+
+    def show_doe_result(self, result: dict) -> None:
+        self._last_run_dir = result.get("run_dir")
+        if self._open_button is not None and self._last_run_dir:
+            self._open_button.configure(state="normal")
+        lines = ["=" * 60, "DOE 试验设计已生成", "=" * 60]
+        for key, value in (result.get("summary") or {}).items():
+            lines.append(f"{key}：{value}")
+        lines.append("因子：" + "、".join(result.get("factor_names") or []))
+        lines.append("")
+        lines.append("运行表 Excel：" + str(result.get("xlsx_path")))
+        lines.append("设计说明：" + str(result.get("report_md")))
+        self._set_text("\n".join(lines))
+        self.status_var.set("DOE 设计已生成")
+
+    def on_close(self) -> None:
+        """关闭窗口：Minitab 清理已在每次分析结束时完成，这里直接退出进程。
+
+        入口使用 ``os._exit`` 是刻意为之：Minitab 的"是否保存项目"弹窗在隐藏
+        窗口时不可见，可能阻塞解释器退出；分析结束时已自动另存消除弹窗，
+        这里再兜底一次，详见 README「设计要点与坑」。
+        """
+        if self._busy and not messagebox.askyesno(
+            "确认退出", "分析仍在进行中，现在退出会中断本次分析。确定退出吗？"
+        ):
+            return
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+        try:
+            logging.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        os._exit(0)
+
+    # ------------------------------------------------------------------
+    def _set_text(self, content: str) -> None:
+        if self._text is None:
+            return
+        self._text.configure(state="normal")
+        self._text.delete("1.0", "end")
+        self._text.insert("end", content)
+        self._text.configure(state="disabled")
+
+
+class DoEDesignDialog:
+    """DOE 试验设计生成对话框（独立于 Excel 分析方法）。"""
+
+    def __init__(self, app: WorkbenchApp):
+        self.app = app
+        self._result = None
+        self._button: ttk.Button | None = None
+
+        self.window = tk.Toplevel(app.root)
+        self.window.title("生成 DOE 试验设计")
+        self.window.geometry("580x390")
+        self.window.transient(app.root)
+        self.window.grab_set()
+
+        self.factors_var = tk.StringVar(value="3")
+        self.runs_var = tk.StringVar(value="")
+        self.reps_var = tk.StringVar(value="1")
+        self.center_var = tk.StringVar(value="0")
+        self.randomize_var = tk.BooleanVar(value=True)
+        self.base_var = tk.StringVar(value="")
+        self.status_var = tk.StringVar(
+            value="2 水平全因子/部分因子设计。运行次数留空 = 全因子；随机种子留空 = 随机。"
+        )
+
+        frame = ttk.Frame(self.window, padding=14)
+        frame.pack(fill="both", expand=True)
+        rows = [
+            ("因子数（2–15）：", self.factors_var),
+            ("运行次数（留空=全因子）：", self.runs_var),
+            ("仿行数：", self.reps_var),
+            ("中心点数：", self.center_var),
+        ]
+        for index, (label, variable) in enumerate(rows):
+            ttk.Label(frame, text=label).grid(
+                row=index, column=0, sticky="e", padx=6, pady=5
+            )
+            ttk.Entry(frame, textvariable=variable, width=18).grid(
+                row=index, column=1, sticky="w", padx=6, pady=5
+            )
+        ttk.Checkbutton(
+            frame, text="随机化运行顺序", variable=self.randomize_var
+        ).grid(row=4, column=0, columnspan=2, sticky="w", padx=6, pady=5)
+        ttk.Label(frame, text="随机种子（可选）：").grid(
+            row=5, column=0, sticky="e", padx=6, pady=5
+        )
+        ttk.Entry(frame, textvariable=self.base_var, width=18).grid(
+            row=5, column=1, sticky="w", padx=6, pady=5
+        )
+        ttk.Label(
+            frame, textvariable=self.status_var, foreground="#555555", wraplength=500
+        ).grid(row=6, column=0, columnspan=2, sticky="w", padx=6, pady=(10, 6))
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=7, column=0, columnspan=2, sticky="e", padx=6, pady=6)
+        ttk.Button(buttons, text="取消", command=self.window.destroy).pack(
+            side="right", padx=6
+        )
+        self._button = ttk.Button(buttons, text="生成设计", command=self.generate)
+        self._button.pack(side="right", padx=6)
+
+    def _parse_int(self, variable, label, default=None, minimum=None):
+        text = variable.get().strip()
+        if not text:
+            return default
+        try:
+            value = int(text)
+        except ValueError as exc:
+            raise ValueError(f"{label}必须是整数：{text}") from exc
+        if minimum is not None and value < minimum:
+            raise ValueError(f"{label}必须 ≥ {minimum}")
+        return value
+
+    def generate(self) -> None:
+        try:
+            factors = self._parse_int(self.factors_var, "因子数", minimum=2)
+            if factors is None or factors > 15:
+                raise ValueError("因子数必须在 2–15 之间")
+            runs = self._parse_int(self.runs_var, "运行次数", minimum=2)
+            replicates = self._parse_int(self.reps_var, "仿行数", default=1, minimum=1)
+            center_points = self._parse_int(
+                self.center_var, "中心点数", default=0, minimum=0
+            )
+            base_text = self.base_var.get().strip()
+            randomize_base = int(base_text) if base_text else None
+        except (ValueError, TypeError) as exc:
+            messagebox.showwarning("参数错误", str(exc), parent=self.window)
+            return
+
+        if self._button is not None:
+            self._button.configure(state="disabled")
+        self.status_var.set("正在启动 Minitab 并生成设计，请稍候...")
+        kwargs = {
+            "factors": factors,
+            "runs": runs,
+            "replicates": replicates,
+            "center_points": center_points,
+            "randomize": self.randomize_var.get(),
+            "randomize_base": randomize_base,
+        }
+        threading.Thread(target=self._worker, args=(kwargs,), daemon=True).start()
+        self.window.after(200, self._poll)
+
+    def _worker(self, kwargs) -> None:
+        try:
+            self._result = ("ok", doe.create_design(**kwargs))
+        except Exception as exc:  # noqa: BLE001
+            self._result = ("err", exc)
+
+    def _poll(self) -> None:
+        if self._result is None:
+            self.window.after(200, self._poll)
+            return
+        kind, payload = self._result
+        if kind == "ok":
+            self.app.show_doe_result(payload)
+            messagebox.showinfo(
+                "DOE 设计已生成",
+                f"运行表：{payload['xlsx_path']}\n\n设计说明：{payload['report_md']}",
+                parent=self.window,
+            )
+            self.window.destroy()
+        else:
+            self._result = None
+            if self._button is not None:
+                self._button.configure(state="normal")
+            self.status_var.set("生成失败，请检查参数或 Minitab 状态。")
+            messagebox.showerror(
+                "生成失败", f"{type(payload).__name__}\n\n{payload}", parent=self.window
+            )
+
+
+def main(argv=None) -> None:
+    setup_logging()
+    argv = list(sys.argv if argv is None else argv)
+
+    root = tk.Tk()
+    try:
+        ttk.Style().theme_use("clam")
+    except tk.TclError:
+        pass
+    app = WorkbenchApp(root)  # noqa: F841 - 保持引用，绑定回调
+    root.protocol("WM_DELETE_WINDOW", app.on_close)
+
+    if "--smoke" in argv:
+        root.withdraw()
+        root.update()
+        # 用临时 Excel 验证"双列方法自动启用第二列下拉框"的界面逻辑
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "smoke.xlsx"
+            pd.DataFrame(
+                {
+                    "X": [1, 2, 3, 4],
+                    "Y": [2.0, 4.1, 5.9, 8.2],
+                    "分组": ["A", "A", "B", "B"],
+                }
+            ).to_excel(sample, index=False)
+            app._file = str(sample)
+            app.sheet_combo["values"] = core.list_sheets(sample)
+            app.sheet_combo.current(0)
+            app.load_sheet()
+            app.method_combo.set("相关性分析")
+            app._on_method_change()
+            assert str(app.column2_combo["state"]) == "readonly", "双列方法应启用第二列"
+            app.method_combo.set("描述性统计")
+            app._on_method_change()
+            assert str(app.column2_combo["state"]) == "disabled", "单列方法应禁用第二列"
+            app.method_combo.set("单样本 t 检验")
+            app._on_method_change()
+            assert str(app.param_entry["state"]) == "normal", "带参数方法应启用参数输入框"
+            assert "popmean" in app.param_var.get(), "参数输入框应带默认值"
+            app.method_combo.set("单因素方差分析")
+            app._on_method_change()
+            assert str(app.column2_combo["state"]) == "readonly", "方差分析应启用第二列"
+            assert any("分类" in str(item) for item in app.column_combo["values"]), (
+                "文本分组列应显示为分类列"
+            )
+            app.method_combo.set("过程能力分析")
+            app._on_method_change()
+            assert str(app.param_entry["state"]) == "normal", "能力分析应启用参数输入框"
+            assert "lsl=" in app.param_var.get(), "能力分析参数应包含 lsl"
+            app.method_combo.set("控制图（I-MR）")
+            app._on_method_change()
+            assert str(app.column2_combo["state"]) == "disabled", "I-MR 应为单列方法"
+            assert str(app.column3_combo["state"]) == "disabled", "I-MR 应为单列方法"
+            app.method_combo.set("测量系统分析（Gage R&R）")
+            app._on_method_change()
+            assert str(app.column2_combo["state"]) == "readonly", "Gage R&R 应启用第二列"
+            assert str(app.column3_combo["state"]) == "readonly", "Gage R&R 应启用第三列"
+            assert str(app.param_entry["state"]) == "normal", "Gage R&R 应启用参数输入框"
+            assert "studyvar" in app.param_var.get(), "Gage R&R 参数应包含 studyvar"
+        root.destroy()
+        print("GUI 冒烟测试通过（1/2/3 列、参数、分类列切换）")
+        return
+
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

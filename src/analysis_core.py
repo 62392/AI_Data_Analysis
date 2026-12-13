@@ -1,0 +1,340 @@
+# -*- coding: utf-8 -*-
+"""分析核心：Excel 读取、列解析、方法调度、结果落盘。
+
+这一层不依赖 tkinter，也不直接解析 Minitab 文本；CLI、GUI、Agent 都调用它。
+"""
+from __future__ import annotations
+
+import logging
+import math
+import shutil
+import time
+from pathlib import Path
+from typing import Sequence
+
+import numpy as np
+import pandas as pd
+
+from config.settings import DEFAULT_ALPHA, DEFAULT_VISIBLE, REPORTS_DIR
+from . import interpret as interpret_module
+from . import report
+from .common import now_iso
+from .methods import METHODS, MethodSpec, get_method
+from .mtb_bridge import BridgeError, MinitabBridge
+
+log = logging.getLogger(__name__)
+
+
+class AnalysisError(RuntimeError):
+    """分析流程中的业务错误（可直接展示给用户）。"""
+
+
+def list_sheets(file) -> list[str]:
+    try:
+        with pd.ExcelFile(file, engine="openpyxl") as excel:
+            return list(excel.sheet_names)
+    except FileNotFoundError as exc:
+        raise AnalysisError(f"找不到 Excel 文件：{file}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise AnalysisError(f"读取 Excel 失败：{type(exc).__name__}: {exc}") from exc
+
+
+def read_sheet(file, sheet=None) -> pd.DataFrame:
+    try:
+        return pd.read_excel(
+            file,
+            sheet_name=sheet if sheet is not None else 0,
+            engine="openpyxl",
+        )
+    except FileNotFoundError as exc:
+        raise AnalysisError(f"找不到 Excel 文件：{file}") from exc
+    except ValueError as exc:
+        sheets = list_sheets(file)
+        raise AnalysisError(
+            f"工作表 {sheet!r} 不存在。可用工作表：{'、'.join(sheets)}"
+        ) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise AnalysisError(f"读取 Excel 失败：{type(exc).__name__}: {exc}") from exc
+
+
+def list_columns(file, sheet=None) -> list[dict]:
+    """列出所有列及有效数值个数，供 GUI/CLI 选择。"""
+    df = read_sheet(file, sheet)
+    columns = []
+    for index in range(df.shape[1]):
+        series = df.iloc[:, index]
+        numeric = pd.to_numeric(series, errors="coerce")
+        valid = int(numeric.notna().sum())
+        columns.append(
+            {
+                "index": index,
+                "name": str(df.columns[index]),
+                "valid_numeric": valid,
+                "total": int(len(series)),
+                "is_numeric": valid > 0,
+            }
+        )
+    return columns
+
+
+def _resolve_column(df: pd.DataFrame, column) -> int:
+    """把列名、0 基序号或 1 基序号统一解析为 0 基列索引。"""
+    if isinstance(column, (int, np.integer)) and not isinstance(column, bool):
+        index = int(column)
+        if 0 <= index < df.shape[1]:
+            return index
+        raise AnalysisError(f"列序号 {index} 超出范围（共 {df.shape[1]} 列）")
+
+    names = list(df.columns)
+    if column in names:
+        return names.index(column)
+
+    text = str(column)
+    if text.isdigit():
+        index = int(text) - 1
+        if 0 <= index < df.shape[1]:
+            return index
+
+    raise AnalysisError(
+        f"找不到列 {column!r}。当前工作表列：{'、'.join(str(n) for n in names)}"
+    )
+
+
+def _extract_columns(file, sheet, columns, kinds=None) -> list[tuple[str, np.ndarray]]:
+    """读取所选列，并按行对齐（多列分析时成对剔除缺失值）。
+
+    ``kinds`` 指定每列类型（``"numeric"`` / ``"category"``），默认全部数值。
+    分类列保留为字符串数组（用于方差分析的分组列等）。
+    """
+    df = read_sheet(file, sheet)
+    indices = []
+    names = []
+    for column in columns:
+        index = _resolve_column(df, column)
+        indices.append(index)
+        names.append(str(df.columns[index]))
+
+    if not kinds:
+        kinds = ["numeric"] * len(indices)
+    kinds = list(kinds)
+    if len(kinds) != len(indices):
+        raise AnalysisError(
+            f"方法列类型定义数量 {len(kinds)} 与所选列数 {len(indices)} 不一致"
+        )
+
+    data = {}
+    for i, (index, kind) in enumerate(zip(indices, kinds)):
+        series = df.iloc[:, index]
+        if kind == "category":
+            data[f"col{i}"] = series.astype("string")
+        else:
+            data[f"col{i}"] = pd.to_numeric(series, errors="coerce")
+
+    numeric = pd.DataFrame(data)
+
+    empty = [
+        names[i]
+        for i in range(len(names))
+        if int(numeric.iloc[:, i].notna().sum()) == 0
+    ]
+    if empty:
+        raise AnalysisError(f"列 {'、'.join(repr(name) for name in empty)} 没有有效数据")
+
+    paired = numeric.dropna(how="any")
+    if paired.empty:
+        raise AnalysisError(
+            "所选列没有同时有效的数值行：已按行对齐剔除缺失值，但没有剩余可用数据"
+        )
+
+    resolved = []
+    for i, kind in enumerate(kinds):
+        column_values = paired.iloc[:, i]
+        if kind == "category":
+            array = column_values.astype(str).to_numpy(dtype=object)
+        else:
+            array = column_values.to_numpy(dtype=float)
+        resolved.append((names[i], array))
+    return resolved
+
+
+def supported_methods() -> list[dict]:
+    return [
+        {
+            "label": spec.label,
+            "engine": spec.engine,
+            "n_columns": spec.n_columns,
+            "description": spec.description,
+            "params": [
+                {
+                    "key": key,
+                    "label": label,
+                    "default": (
+                        None
+                        if default is None
+                        or (isinstance(default, float) and math.isnan(default))
+                        else float(default)
+                    ),
+                    "required": default is None,
+                    "optional": isinstance(default, float) and math.isnan(default),
+                }
+                for key, default, label in spec.params
+            ],
+        }
+        for spec in METHODS.values()
+    ]
+
+
+def run_analysis(
+    file,
+    sheet,
+    columns,
+    method: str = "描述性统计",
+    *,
+    alpha: float = DEFAULT_ALPHA,
+    out_root=None,
+    visible: bool = DEFAULT_VISIBLE,
+    bridge: MinitabBridge | None = None,
+    keep_bridge: bool = False,
+    make_charts: bool = True,
+    params: dict | None = None,
+    interpret: bool = True,
+) -> dict:
+    """执行一次完整分析：读数据 → 调用引擎 → 出图 → 生成报告目录。
+
+    参数 ``bridge`` / ``keep_bridge``
+    --------------------------------
+    - 由本函数创建的 Minitab 实例，默认在分析结束后调用 ``shutdown()`` 关闭
+      （先自动另存再退出，避免"是否保存项目"弹窗阻塞，详见 mtb_bridge 文档）；
+    - 调用方自己传入 ``bridge`` 时，本函数不会关闭它，由调用方负责；
+    - 需要在一个 Minitab 会话里连续跑多次分析时，传 ``keep_bridge=True``。
+    """
+    spec: MethodSpec = get_method(method)
+    if not 0.0 < float(alpha) < 1.0:
+        raise AnalysisError(f"显著性水平 α 必须在 (0, 1) 之间，当前为 {alpha}")
+
+    column_list = list(columns) if isinstance(columns, (list, tuple)) else [columns]
+    if len(column_list) != spec.n_columns:
+        raise AnalysisError(
+            f"方法 {spec.label} 需要 {spec.n_columns} 列，实际选择了 {len(column_list)} 列"
+        )
+
+    # 合并方法参数：注册表默认值 + 调用方覆盖值。
+    # 默认值 None = 必填；NaN = 可选（未提供时为 None）；数值 = 默认值。
+    method_params: dict[str, float | None] = {}
+    required: dict[str, str] = {}
+    for key, default, label in spec.params:
+        if default is None:
+            method_params[key] = None
+            required[key] = label
+        elif isinstance(default, float) and math.isnan(default):
+            method_params[key] = None
+        else:
+            method_params[key] = float(default)
+
+    for key, value in (params or {}).items():
+        if key not in method_params:
+            allowed = "、".join(method_params) or "无"
+            raise AnalysisError(
+                f"方法 {spec.label} 不支持参数 {key!r}（可用参数：{allowed}）"
+            )
+        try:
+            method_params[key] = float(value)
+        except (TypeError, ValueError) as exc:
+            raise AnalysisError(f"参数 {key} 的值必须是数字，收到 {value!r}") from exc
+
+    missing = [key for key in required if method_params[key] is None]
+    if missing:
+        labels = "、".join(f"{key}（{required[key]}）" for key in missing)
+        raise AnalysisError(f"方法 {spec.label} 缺少必需参数：{labels}")
+
+    resolved = _extract_columns(file, sheet, column_list, spec.column_kinds or None)
+    named_columns: dict[str, np.ndarray] = {}
+    for name, values in resolved:
+        key = name
+        suffix = 2
+        while key in named_columns:  # 表头重名时自动区分
+            key = f"{name} #{suffix}"
+            suffix += 1
+        named_columns[key] = values
+
+    run_dir = report.new_run_dir(out_root or REPORTS_DIR)
+    ctx = {
+        "alpha": float(alpha),
+        "chart_dir": run_dir / "charts",
+        "make_charts": make_charts,
+        "params": method_params,
+    }
+
+    started_at = now_iso()
+    start_time = time.perf_counter()
+    engine_bridge = bridge
+    bridge_created = False
+    try:
+        if spec.engine == "minitab" and engine_bridge is None:
+            engine_bridge = MinitabBridge(visible=visible)
+            bridge_created = True
+
+        payload = spec.runner(engine_bridge, named_columns, ctx)
+    except BridgeError as exc:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        raise AnalysisError(str(exc)) from exc
+    except Exception:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        raise
+    finally:
+        # Minitab 自动化实例必须显式结束，否则会残留隐藏进程
+        if bridge_created and not keep_bridge:
+            try:
+                engine_bridge.shutdown()
+            except Exception as exc:  # noqa: BLE001 - 清理失败不应吞掉分析结果
+                log.warning("关闭 Minitab 失败：%s", exc)
+
+    duration = time.perf_counter() - start_time
+
+    result = {
+        "method": spec.label,
+        "method_description": spec.description,
+        "engine": "Minitab COM" if spec.engine == "minitab" else "Python",
+        "input": {
+            "file": str(file),
+            "sheet": str(sheet) if sheet is not None else "",
+            "columns": [name for name, _ in resolved],
+            "n": int(resolved[0][1].size),
+        },
+        "alpha": float(alpha),
+        "params": method_params,
+        "metrics": payload.get("metrics", {}),
+        "conclusion": payload.get("conclusion", ""),
+        "charts": payload.get("charts", []),
+        "raw_log": None,
+        "started_at": started_at,
+        "finished_at": now_iso(),
+        "duration_sec": round(duration, 2),
+    }
+
+    if payload.get("raw"):
+        raw_path = report.save_raw(run_dir, payload["raw"])
+        result["raw_log"] = str(raw_path)
+
+    if interpret:
+        try:
+            result["interpretation"] = interpret_module.build_interpretation(result)
+        except Exception as exc:  # noqa: BLE001 - 解读失败不影响分析结果
+            log.warning("生成解读失败：%s", exc)
+
+    report.save_json(result, run_dir)
+    report.save_markdown(result, run_dir)
+
+    result["run_dir"] = str(run_dir)
+    result["report_md"] = str(run_dir / "report.md")
+    result["result_json"] = str(run_dir / "result.json")
+
+    log.info(
+        "分析完成：%s | %s | n=%s | %.2fs | %s",
+        spec.label,
+        "、".join(result["input"]["columns"]),
+        result["input"]["n"],
+        duration,
+        run_dir,
+    )
+    return result

@@ -1,0 +1,46 @@
+{
+  "Total Gage R&R": {
+    "variance": 0.529,
+    "pct_contribution": 2.563,
+    "sd": 0.72732,
+    "study_var": 4.3639,
+    "pct_study_var": 16.011
+  },
+  "Repeatability": {
+    "variance": 0.3685,
+    "pct_contribution": 1.786,
+    "sd": 0.60708,
+    "study_var": 3.6425,
+    "pct_study_var": 13.364
+  },
+  "Reproducibility": {
+    "variance": 0.1604,
+    "pct_contribution": 0.777,
+    "sd": 0.40056,
+    "study_var": 2.4033,
+    "pct_study_var": 8.817
+  },
+  "Operator": {
+    "variance": 0.1604,
+    "pct_contribution": 0.777,
+    "sd": 0.40056,
+    "study_var": 2.4033,
+    "pct_study_var": 8.817
+  },
+  "Part-to-Part": {
+    "variance": 20.1075,
+    "pct_contribution": 97.437,
+    "sd": 4.48414,
+    "study_var": 26.9049,
+    "pct_study_var": 98.71
+  },
+  "Total Variation": {
+    "variance": 20.6365,
+    "pct_contribution": 100.0,
+    "sd": 4.54274,
+    "study_var": 27.2565,
+    "pct_study_var": 100.0
+  },
+  "distinct_categories": 8.0,
+  "studyvar": 6.0
+}
