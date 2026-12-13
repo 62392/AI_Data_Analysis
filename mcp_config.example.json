@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "ai-data-analysis": {
+      "command": "C:\\AI_Data_Analysis\\.venv\\Scripts\\python.exe",
+      "args": [
+        "C:\\AI_Data_Analysis\\mcp_server.py"
+      ]
+    }
+  }
+}

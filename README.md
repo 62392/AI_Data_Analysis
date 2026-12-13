@@ -28,6 +28,7 @@ C:\AI_Data_Analysis\
 │  ├─ interpret.py         # AI 解读层：本地规则引擎 + 可选 LLM 增强
 │  ├─ doe.py               # DOE 试验设计生成（Minitab FFDESIGN，输出 Excel 运行表）
 │  ├─ doe_analysis.py      # DOE 数据分析（效应/ANOVA/曲率/失拟 + Pareto/主效应/交互图）
+│  ├─ mcp_server.py        # 本地 MCP server：把分析/DOE/报告能力暴露给 Agent
 │  └─ common.py            # 日志、时间戳、数值格式化
 ├─ tests\
 │  ├─ test_parsers.py      # 解析器金标准测试（不依赖 Minitab）
@@ -37,6 +38,7 @@ C:\AI_Data_Analysis\
 │  ├─ test_msa.py          # Gage R&R runner 测试（fixture 假桥接）
 │  ├─ test_doe.py          # DOE 设计生成测试（fixture 假桥接）
 │  ├─ test_doe_analysis.py # DOE 数据分析测试（合成数据，不依赖 Minitab）
+│  ├─ test_mcp_server.py   # MCP 工具函数 + stdio 协议往返测试
 │  ├─ test_interpret.py    # AI 解读层测试（不调用 LLM）
 │  ├─ check_pipeline.py    # 端到端真机检查（需 Minitab）
 │  ├─ capture_fixtures.py  # 从真实 Minitab 采集测试样本
@@ -44,6 +46,8 @@ C:\AI_Data_Analysis\
 ├─ ai_workbench.py         # 桌面 GUI 入口（兼容旧名字）
 ├─ workbench.py            # 桌面 GUI 实现
 ├─ run.py                  # 命令行入口（供 Agent / 自动化调用）
+├─ mcp_server.py           # MCP server 入口（stdio，供 Claude Code / Desktop 拉起）
+├─ mcp_config.example.json # MCP 客户端配置示例
 ├─ archive\                # v1 旧代码归档（不参与运行）
 ├─ input\ output\ reports\ logs\
 └─ 分析报告.xlsx            # 历史示例数据（10 个数值）
@@ -246,6 +250,61 @@ CLI 加 `--no-interpret` 可关闭解读；`--json` 输出会包含 `interpretat
 
 ---
 
+## Agent 工具化（MCP）
+
+`mcp_server.py` 是一个本地 stdio MCP server，把工作台能力暴露给 Agent，实现
+“自然语言 → 选方法 → 分析 → 解读 → 报告”的闭环。服务端不调用 LLM：
+自然语言理解由客户端 Agent 完成，服务端只提供确定性的统计工具。
+
+### 安装与连接
+
+```powershell
+# 只需一次（mcp 2.x）
+.venv\Scripts\python.exe -m pip install "mcp>=2.3"
+```
+
+Claude Code（在项目根目录执行，重启会话后用 `/mcp` 查看状态）：
+
+```powershell
+claude mcp add ai-data-analysis -- C:\AI_Data_Analysis\.venv\Scripts\python.exe C:\AI_Data_Analysis\mcp_server.py
+```
+
+Claude Desktop：把 `mcp_config.example.json` 的内容合并到 `claude_desktop_config.json`，
+重启客户端。
+
+> 若启用 LLM 解读增强，请把 `WORKBENCH_LLM_*` 环境变量配置在 MCP 客户端的
+> server `env` 里（服务进程不会自动继承你当前终端的环境变量）。
+
+### 工具
+
+| 工具 | 作用 |
+|---|---|
+| `get_workbench_info` | 版本、路径、方法数量与运行约定 |
+| `list_methods` | 方法、引擎、列数要求、参数与默认值 |
+| `list_sheets` / `list_columns` | 查看 Excel 工作表和列 |
+| `run_analysis` | 执行任意分析方法，返回 metrics/conclusion/tables/charts/interpretation 和报告路径 |
+| `generate_doe_design` | 生成 DOE 设计 Excel |
+| `analyze_doe` | DOE 分析（因子 + 响应） |
+| `read_report` / `get_result` | 读取 Markdown 报告 / result.json |
+| `list_recent_runs` | 最近的分析目录 |
+
+所有工具返回 JSON：成功 `{"ok": true, ...}`，失败 `{"ok": false, "error": ...}`。
+服务端 stdout 专用于 MCP 协议，日志写 `logs/workbench.log` 和 stderr。
+
+### 典型对话
+
+> 用户：分析 `实验数据.xlsx` 的「原始数据」表，X 和 Y 是否相关？
+
+Agent 的调用顺序通常是：
+`list_sheets` → `list_columns` → `run_analysis(method="相关性分析")` →
+根据 `interpretation` 用中文回答；需要完整报告时再调用 `read_report`。
+
+DOE 场景：`generate_doe_design` → 填响应 → `analyze_doe`。
+服务端还注册了一个 MCP prompt「自然语言数据分析」，可直接把问题、文件和工作表
+交给 Agent 规划。
+
+---
+
 ## 扩展新分析方法
 
 只需两步（以「卡方拟合优度检验」为例）：
@@ -349,12 +408,19 @@ GUI 的方法下拉框、数据列启用逻辑、参数输入框和 CLI 的 `--m
     秒级完成；ANOVA 使用 statsmodels 的公式接口（0.15 的 `anova_lm` 只接受公式模型）。
     饱和设计（残差自由度为 0）下 bse/p 值必然是 NaN，属于预期行为，P 值统一显示为“—”。
 
+11. **MCP 工具在 worker 线程执行，Minitab COM 必须显式初始化。**
+    MCP 2.x 会把同步工具放到线程池里运行；win32com 的 `Dispatch` 在该线程会报
+    “尚未调用 CoInitialize”。`MinitabBridge.__init__` 因此显式调用
+    `pythoncom.CoInitialize()`，`shutdown()` 在 `finally` 中配对
+    `CoUninitialize()`，CLI 和 MCP 两种调用方式都能正常工作。
+    MCP server 的 stdout 专用于协议，日志只能走 stderr / 文件。
+
 ---
 
 ## 测试
 
 ```bat
-:: 全部单元测试（119 项，秒级，不需要 Minitab；含 SPC 判异、MSA、DOE 设计/分析、AI 解读）
+:: 全部单元测试（132 项，秒级，不需要 Minitab；含 SPC 判异、MSA、DOE 设计/分析、MCP、AI 解读）
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 
 :: 端到端真机检查（会启动 Minitab，约 10–20 秒）

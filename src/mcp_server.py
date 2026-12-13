@@ -1,0 +1,438 @@
+# -*- coding: utf-8 -*-
+"""本地 MCP server：把 AI 数据分析工作台的能力暴露给 Agent。
+
+启动（stdio，由 MCP 客户端拉起）：
+    .venv\\Scripts\\python.exe mcp_server.py
+
+设计约定
+--------
+- 所有工具返回 JSON 文本：成功 ``{"ok": true, ...}``，失败
+  ``{"ok": false, "error": ..., "error_type": ...}``；
+- stdout 专用于 MCP 协议，日志只写 ``logs/workbench.log`` 和 stderr；
+- 相对路径按项目根目录解析，Agent 不必关心服务进程的当前目录；
+- 每次分析仍复用 ``analysis_core.run_analysis``，自动落盘 JSON + Markdown + 图表。
+"""
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+from mcp.server.mcpserver import MCPServer
+
+from config.settings import BASE_DIR, REPORTS_DIR
+from . import analysis_core as core
+from . import doe
+from .common import setup_logging
+
+log = logging.getLogger(__name__)
+
+SERVER_NAME = "ai-data-analysis-workbench"
+SERVER_VERSION = "2.1.0"
+
+USAGE_GUIDE = """\
+# AI 数据分析工作台 MCP 使用指南
+
+## 推荐流程
+1. `list_sheets(file)` 查看工作表。
+2. `list_columns(file, sheet)` 查看列名/序号、有效数值个数和分类列。
+3. `list_methods()` 查看方法、所需列数、参数与默认值。
+4. `run_analysis(...)` 执行分析，返回 metrics、conclusion、tables、charts、
+   interpretation 以及报告路径。
+5. `read_report(run_dir)` 读取中文报告全文；`get_result(run_dir)` 读取结构化 JSON。
+
+## DOE 流程
+1. `generate_doe_design(...)` 生成设计 Excel（含空白「响应」列）。
+2. 采集数据后调用 `analyze_doe(file, factors=[...], response="响应")`。
+3. 因子列可以是 -1/+1/0 编码值，也可以是两水平原始值（如 20/40）。
+
+## 约定
+- 列可以传列名或 1 基序号；多列方法的顺序由方法定义决定
+  （例如单因素 ANOVA：响应列在前、分组列在后）。
+- 相对路径按项目根目录解析；报告默认写到 `reports/<时间戳>/`。
+- 所有工具返回 JSON；成功 `{"ok": true, ...}`，失败 `{"ok": false, "error": ...}`。
+- Minitab 引擎的方法会启动本机 Minitab，单次约 5–12 秒；Python 方法通常 1–2 秒。
+"""
+
+server = MCPServer(
+    name=SERVER_NAME,
+    title="AI 数据分析工作台",
+    description="本地 Excel + Minitab / Python 统计分析：分析、DOE、图表与中文报告。",
+    instructions=USAGE_GUIDE,
+    version=SERVER_VERSION,
+)
+
+
+# ---------------------------------------------------------------------------
+# 辅助函数
+# ---------------------------------------------------------------------------
+def _json(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+
+
+def _ok(**payload: Any) -> str:
+    return _json({"ok": True, **payload})
+
+
+def _error(exc: Exception) -> str:
+    message = str(exc) or type(exc).__name__
+    log.warning("MCP 工具返回错误：%s", message)
+    return _json({"ok": False, "error": message, "error_type": type(exc).__name__})
+
+
+def _resolve_file(file: str) -> Path:
+    """相对路径按项目根目录解析，并确认文件存在。"""
+    path = Path(file).expanduser()
+    if not path.is_absolute():
+        path = BASE_DIR / path
+    path = path.resolve()
+    if not path.exists():
+        raise FileNotFoundError(f"找不到文件：{path}")
+    if not path.is_file():
+        raise ValueError(f"不是文件：{path}")
+    return path
+
+
+def _resolve_run_dir(run_dir: str) -> Path:
+    path = Path(run_dir).expanduser()
+    if not path.is_absolute():
+        path = BASE_DIR / path
+    path = path.resolve()
+    if not path.is_dir():
+        raise FileNotFoundError(f"找不到报告目录：{path}")
+    return path
+
+
+def _first_sheet(path: Path, sheet: str | None) -> str | None:
+    if sheet:
+        return sheet
+    sheets = core.list_sheets(path)
+    return sheets[0] if sheets else None
+
+
+def _resolve_out_root(out_root: str | None) -> str | None:
+    if not out_root:
+        return None
+    path = Path(out_root).expanduser()
+    if not path.is_absolute():
+        path = BASE_DIR / path
+    return str(path)
+
+
+# ---------------------------------------------------------------------------
+# 查询类工具
+# ---------------------------------------------------------------------------
+@server.tool(
+    description="返回工作台版本、项目路径、报告目录、可用方法数量和运行约定。"
+)
+def get_workbench_info() -> str:
+    """工作台环境信息。"""
+    try:
+        methods = core.supported_methods()
+        return _ok(
+            server=SERVER_NAME,
+            version=SERVER_VERSION,
+            project_dir=str(BASE_DIR),
+            reports_dir=str(REPORTS_DIR),
+            method_count=len(methods),
+            engines=sorted({method["engine"] for method in methods}),
+            notes=[
+                "Minitab 引擎的方法需要本机安装 Minitab 22 并注册 COM（Mtb.Application）。",
+                "每次分析写入 reports/<时间戳>/：result.json、report.md 和 charts/。",
+                "相对路径按项目根目录解析。",
+            ],
+        )
+    except Exception as exc:  # noqa: BLE001 - 工具错误以 JSON 返回
+        return _error(exc)
+
+
+@server.tool(
+    description="列出所有统计分析方法：名称、引擎、所需列数、参数说明和默认值。"
+)
+def list_methods() -> str:
+    """列出方法注册表。"""
+    try:
+        return _ok(methods=core.supported_methods())
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@server.tool(description="列出 Excel 文件中的工作表名称。file 可为相对项目根目录的路径。")
+def list_sheets(file: str) -> str:
+    """列出工作表。"""
+    try:
+        path = _resolve_file(file)
+        return _ok(file=str(path), sheets=core.list_sheets(path))
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@server.tool(
+    description="列出工作表各列：序号、名称、有效数值个数、总行数和是否为数值列。"
+)
+def list_columns(file: str, sheet: str | None = None) -> str:
+    """列出列信息。"""
+    try:
+        path = _resolve_file(file)
+        resolved_sheet = _first_sheet(path, sheet)
+        columns = core.list_columns(path, resolved_sheet)
+        return _ok(file=str(path), sheet=resolved_sheet or "", columns=columns)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+# ---------------------------------------------------------------------------
+# 分析类工具
+# ---------------------------------------------------------------------------
+@server.tool(
+    description=(
+        "执行一次统计分析。columns 为列名或 1 基序号列表，顺序按方法要求；"
+        "params 为方法参数字典（如 {\"lsl\": 44, \"usl\": 56}）。"
+        "返回 metrics、conclusion、tables、charts、interpretation 和报告路径。"
+        "DOE 分析请优先使用 analyze_doe。"
+    )
+)
+def run_analysis(
+    file: str,
+    sheet: str | None = None,
+    columns: list[str] | None = None,
+    method: str = "描述性统计",
+    alpha: float = 0.05,
+    params: dict[str, float | str] | None = None,
+    interpret: bool = True,
+    make_charts: bool = True,
+    visible: bool = False,
+    out_root: str | None = None,
+) -> str:
+    """执行分析并返回完整结果。"""
+    try:
+        if not columns:
+            raise ValueError("需要提供 columns（至少一列）")
+        path = _resolve_file(file)
+        resolved_sheet = _first_sheet(path, sheet)
+        result = core.run_analysis(
+            file=path,
+            sheet=resolved_sheet,
+            columns=list(columns),
+            method=method,
+            alpha=float(alpha),
+            out_root=_resolve_out_root(out_root),
+            visible=bool(visible),
+            make_charts=bool(make_charts),
+            params=params or {},
+            interpret=bool(interpret),
+        )
+        return _ok(result=result)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@server.tool(
+    description=(
+        "生成 2 水平全因子/部分因子 DOE 设计，输出可直接填写响应值的 Excel 运行表、"
+        "设计说明和原始输出。include_rows=true 时在响应中附带全部运行行。"
+    )
+)
+def generate_doe_design(
+    factors: int,
+    runs: int | None = None,
+    replicates: int = 1,
+    center_points: int = 0,
+    fraction: int | None = None,
+    randomize: bool = True,
+    randomize_base: int | None = None,
+    include_rows: bool = False,
+) -> str:
+    """生成 DOE 设计。"""
+    try:
+        result = doe.create_design(
+            factors=int(factors),
+            runs=int(runs) if runs is not None else None,
+            replicates=int(replicates),
+            center_points=int(center_points),
+            fraction=int(fraction) if fraction is not None else None,
+            randomize=bool(randomize),
+            randomize_base=int(randomize_base) if randomize_base is not None else None,
+        )
+        payload = {
+            key: result.get(key)
+            for key in (
+                "method",
+                "engine",
+                "summary",
+                "factor_names",
+                "columns",
+                "xlsx_path",
+                "report_md",
+                "result_json",
+                "raw_log",
+                "run_dir",
+                "started_at",
+                "finished_at",
+            )
+        }
+        if include_rows:
+            payload["rows"] = result.get("rows")
+        return _ok(**payload)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@server.tool(
+    description=(
+        "分析 DOE 设计表：factors 为因子列（至少 2 个），response 为响应列。"
+        "自动编码 ±1/0 或两水平原始值，返回效应、ANOVA、曲率/失拟检验和图表。"
+    )
+)
+def analyze_doe(
+    file: str,
+    factors: list[str],
+    response: str,
+    sheet: str | None = None,
+    alpha: float = 0.05,
+    make_charts: bool = True,
+) -> str:
+    """DOE 数据分析便捷入口。"""
+    try:
+        if not factors or len(factors) < 2:
+            raise ValueError("DOE 分析至少需要 2 个因子列")
+        if response in factors:
+            raise ValueError("响应列不能同时作为因子列")
+        path = _resolve_file(file)
+        resolved_sheet = _first_sheet(path, sheet)
+        result = core.run_analysis(
+            file=path,
+            sheet=resolved_sheet,
+            columns=list(factors) + [response],
+            method="DOE 试验分析",
+            alpha=float(alpha),
+            make_charts=bool(make_charts),
+        )
+        return _ok(result=result)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+# ---------------------------------------------------------------------------
+# 结果读取工具
+# ---------------------------------------------------------------------------
+@server.tool(
+    description="读取一次分析的 Markdown 报告全文。run_dir 为结果目录（含 report.md）。"
+)
+def read_report(run_dir: str) -> str:
+    """读取 report.md。"""
+    try:
+        path = _resolve_run_dir(run_dir)
+        report_file = path / "report.md"
+        if not report_file.exists():
+            raise FileNotFoundError(f"目录中没有 report.md：{path}")
+        return _ok(
+            run_dir=str(path),
+            content=report_file.read_text(encoding="utf-8"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@server.tool(
+    description=(
+        "读取一次分析的结构化结果 result.json"
+        "（含 metrics、conclusion、tables、charts、interpretation）。"
+    )
+)
+def get_result(run_dir: str) -> str:
+    """读取 result.json。"""
+    try:
+        path = _resolve_run_dir(run_dir)
+        result_file = path / "result.json"
+        if not result_file.exists():
+            raise FileNotFoundError(f"目录中没有 result.json：{path}")
+        data = json.loads(result_file.read_text(encoding="utf-8"))
+        return _ok(run_dir=str(path), result=data)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@server.tool(
+    description="列出最近的分析/DOE 报告目录（按时间倒序），用于查找之前的结果。"
+)
+def list_recent_runs(limit: int = 10) -> str:
+    """列出最近报告。"""
+    try:
+        limit = max(1, min(int(limit), 50))
+        runs: list[dict] = []
+        if REPORTS_DIR.exists():
+            candidates = sorted(
+                (path for path in REPORTS_DIR.iterdir() if path.is_dir()),
+                key=lambda path: path.stat().st_mtime,
+                reverse=True,
+            )
+            for path in candidates[:limit]:
+                info: dict[str, Any] = {"run_dir": str(path), "name": path.name}
+                result_file = path / "result.json"
+                if result_file.exists():
+                    try:
+                        data = json.loads(result_file.read_text(encoding="utf-8"))
+                        info.update(
+                            {
+                                "method": data.get("method"),
+                                "finished_at": data.get("finished_at"),
+                                "conclusion": data.get("conclusion"),
+                            }
+                        )
+                    except Exception:  # noqa: BLE001 - 损坏的结果文件跳过即可
+                        pass
+                runs.append(info)
+        return _ok(limit=limit, runs=runs)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+# ---------------------------------------------------------------------------
+# MCP Prompt / Resource
+# ---------------------------------------------------------------------------
+@server.prompt(
+    title="自然语言数据分析",
+    description="根据用户的问题和数据文件，规划并执行一次完整分析。",
+)
+def analyze_with_natural_language(question: str, file: str, sheet: str = "") -> str:
+    """生成给 Agent 的分析规划提示词。"""
+    sheet_text = sheet or "（未指定，先调用 list_sheets 查看）"
+    return f"""你是 AI 数据分析工作台的助手。用户问题：
+
+「{question}」
+
+数据文件：{file}
+工作表：{sheet_text}
+
+请按以下步骤工作：
+1. 调用 list_sheets / list_columns 了解数据结构，确认列名和数值列；
+2. 调用 list_methods 选择最合适的统计方法，注意方法的列数和参数要求；
+3. 调用 run_analysis 执行分析（或 analyze_doe 做 DOE 分析）；
+4. 根据返回的 metrics、conclusion 和 interpretation，用中文回答用户问题；
+5. 需要完整报告时调用 read_report，需要结构化数据时调用 get_result。
+不要编造结果；如果数据不满足方法要求，先说明原因并建议替代方案。
+"""
+
+
+@server.resource(
+    "workbench://guide",
+    title="MCP 使用指南",
+    description="工具清单、推荐工作流和路径约定。",
+    mime_type="text/markdown",
+)
+def usage_guide() -> str:
+    """返回使用指南。"""
+    return USAGE_GUIDE
+
+
+def main() -> None:
+    """启动 stdio MCP server。"""
+    setup_logging()
+    log.info("启动 MCP server（stdio）：%s v%s", SERVER_NAME, SERVER_VERSION)
+    server.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

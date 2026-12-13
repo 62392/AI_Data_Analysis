@@ -22,6 +22,7 @@ import time
 import uuid
 from typing import Iterable, Mapping, Sequence
 
+import pythoncom
 import win32com.client
 
 from config.settings import DEFAULT_VISIBLE, MINITAB_PROGID
@@ -239,13 +240,23 @@ class MinitabBridge:
         prog_id: str = MINITAB_PROGID,
     ):
         self._closed = False
+        self._com_initialized = False
         self._initial_pids = list_minitab_pids()
         self.cleanup_stale_auto_saves()
+        # COM 是按线程初始化的。CLI 的主线程通常已由 win32com 自动初始化，
+        # 但 MCP server 等场景会在 worker 线程里调用，必须显式 CoInitialize，
+        # 否则 Dispatch 会报"尚未调用 CoInitialize"。
+        try:
+            pythoncom.CoInitialize()
+            self._com_initialized = True
+        except Exception as exc:  # noqa: BLE001 - 已初始化（模式不同）时继续尝试
+            log.debug("当前线程 COM 初始化被跳过：%s", exc)
         try:
             self.app = win32com.client.Dispatch(prog_id)
             self.app.UserInterface.Visible = bool(visible)
             self.project = self.app.ActiveProject
         except Exception as exc:  # noqa: BLE001 - 统一转成项目内异常
+            self._release_com()
             raise BridgeError(
                 f"无法启动 Minitab（ProgID={prog_id}）：{type(exc).__name__}: {exc}"
             ) from exc
@@ -597,6 +608,16 @@ class MinitabBridge:
             except OSError:
                 continue
 
+    def _release_com(self) -> None:
+        """释放本线程的 COM 初始化（与 __init__ 中的 CoInitialize 配对）。"""
+        if not self._com_initialized:
+            return
+        self._com_initialized = False
+        try:
+            pythoncom.CoUninitialize()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("CoUninitialize 失败：%s", exc)
+
     def shutdown(self) -> None:
         """干净地结束本次分析启动的 Minitab 实例。
 
@@ -613,19 +634,22 @@ class MinitabBridge:
             return
         self._closed = True
 
-        if not self._spawned_pids:
-            log.info("Minitab 为复用实例（非本进程启动），跳过保存与关闭")
-            return
-
         try:
-            save_path = self._auto_save_path()
-            self.project.SaveAs(save_path)
-            log.info("已自动另存临时项目，避免退出保存弹窗：%s", save_path)
-        except Exception as exc:  # noqa: BLE001 - 另存失败时仍尝试退出
-            log.warning("自动另存项目失败（退出时可能弹保存提示）：%s", exc)
+            if not self._spawned_pids:
+                log.info("Minitab 为复用实例（非本进程启动），跳过保存与关闭")
+                return
 
-        try:
-            self.app.Quit()
-            log.info("已请求 Minitab 退出")
-        except Exception as exc:  # noqa: BLE001
-            log.warning("请求 Minitab 退出失败：%s", exc)
+            try:
+                save_path = self._auto_save_path()
+                self.project.SaveAs(save_path)
+                log.info("已自动另存临时项目，避免退出保存弹窗：%s", save_path)
+            except Exception as exc:  # noqa: BLE001 - 另存失败时仍尝试退出
+                log.warning("自动另存项目失败（退出时可能弹保存提示）：%s", exc)
+
+            try:
+                self.app.Quit()
+                log.info("已请求 Minitab 退出")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("请求 Minitab 退出失败：%s", exc)
+        finally:
+            self._release_com()
