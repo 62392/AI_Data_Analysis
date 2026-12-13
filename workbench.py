@@ -994,6 +994,10 @@ def main(argv=None) -> None:
             app.method_combo.set("描述性统计")
             app._on_method_change()
             assert str(app.column_combo["state"]) == "readonly", "切回单列方法应恢复列选择"
+            dialog = DoEAnalysisDialog(app)
+            assert dialog.factor_list.size() >= 2, "DOE 对话框应列出数值列"
+            assert dialog.response_var.get(), "DOE 对话框应预选响应列"
+            dialog.window.destroy()
         root.destroy()
         print("GUI 冒烟测试通过（1/2/3 列、参数、分类列切换）")
         return
