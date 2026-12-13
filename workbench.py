@@ -8,7 +8,7 @@
 支持单列方法（描述统计、正态性检验）和双列方法（相关性分析、回归分析）：
 方法需要几列由注册表里的 ``n_columns`` 决定，"第二列"下拉框会自动启用/禁用。
 
-启动：python ai_workbench.py   或   python workbench.py
+旧版 Tk 启动：python ai_workbench_tk.py（也可直接运行本文件）
 """
 from __future__ import annotations
 
@@ -77,25 +77,35 @@ class WorkbenchApp:
     # ------------------------------------------------------------------
     def _build(self) -> None:
         self.root.title(APP_TITLE)
-        self.root.geometry("1240x840")
-        self.root.minsize(1040, 700)
+        self.root.geometry("1320x900")
+        self.root.minsize(1120, 760)
+        self._configure_style()
+        self.root.configure(bg="#F3F6FA")
 
-        ttk.Label(
-            self.root, text=APP_TITLE, font=("Microsoft YaHei UI", 20, "bold")
-        ).pack(pady=(16, 2))
-        ttk.Label(
-            self.root, text="Excel 数据 → Minitab / Python 统计引擎 → 图表与报告",
-            font=("Microsoft YaHei UI", 10),
-        ).pack(pady=(0, 10))
+        header = tk.Frame(self.root, bg="#14263D", height=104)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        tk.Label(
+            header, text=APP_TITLE, bg="#14263D", fg="#F8FAFC",
+            font=("Microsoft YaHei UI", 21, "bold"), anchor="w",
+        ).pack(anchor="w", padx=28, pady=(17, 2))
+        tk.Label(
+            header, text="从数据范围到分析结论，清楚选择、可靠复现",
+            bg="#14263D", fg="#B9C9DB", font=("Microsoft YaHei UI", 10), anchor="w",
+        ).pack(anchor="w", padx=30)
 
-        main = ttk.Frame(self.root, padding=14)
+        main = ttk.Frame(self.root, padding=(22, 16, 22, 12), style="App.TFrame")
         main.pack(fill="both", expand=True)
 
         # 1. 数据文件
-        file_frame = ttk.LabelFrame(main, text="  1. 数据文件  ", padding=10)
-        file_frame.pack(fill="x", pady=5)
-        ttk.Label(file_frame, textvariable=self.file_var, wraplength=920).pack(
-            side="left", padx=6
+        file_frame = ttk.LabelFrame(
+            main, text=" 01  数据源与范围 ", padding=(14, 10), style="Card.TLabelframe"
+        )
+        file_frame.pack(fill="x", pady=(0, 10))
+        ttk.Label(
+            file_frame, textvariable=self.file_var, wraplength=760, style="Muted.TLabel"
+        ).pack(
+            side="left", padx=8, fill="x", expand=True
         )
         ttk.Button(file_frame, text="浏览 Excel 文件", command=self.choose_file).pack(
             side="right", padx=6
@@ -112,8 +122,10 @@ class WorkbenchApp:
         self._scope_button.pack(side="right", padx=6)
 
         # 2. 分析设置
-        setting = ttk.LabelFrame(main, text="  2. 分析设置  ", padding=10)
-        setting.pack(fill="x", pady=5)
+        setting = ttk.LabelFrame(
+            main, text=" 02  分析方案 ", padding=(14, 10), style="Card.TLabelframe"
+        )
+        setting.pack(fill="x", pady=(0, 10))
 
         ttk.Label(setting, text="工作表：").grid(row=0, column=0, padx=4, pady=4)
         self.sheet_combo = ttk.Combobox(setting, state="readonly", width=14)
@@ -155,7 +167,7 @@ class WorkbenchApp:
         ).grid(row=1, column=4, columnspan=2, padx=4, pady=(4, 2), sticky="w")
 
         self._run_button = ttk.Button(
-            setting, text="开始分析", command=self.start_analysis
+            setting, text="开始分析", command=self.start_analysis, style="Primary.TButton"
         )
         self._run_button.grid(row=1, column=6, padx=6, pady=(4, 2))
         self._open_button = ttk.Button(
@@ -199,20 +211,27 @@ class WorkbenchApp:
 
         # 3. 数据预览
         preview = ttk.LabelFrame(
-            main, text=f"  3. 数据预览（前 {PREVIEW_ROWS} 行）  ", padding=8
+            main,
+            text=f" 03  当前范围预览（最多 {PREVIEW_ROWS} 行） ",
+            padding=(12, 8),
+            style="Card.TLabelframe",
         )
         preview.pack(fill="both", expand=True, pady=5)
         tree_frame = ttk.Frame(preview)
         tree_frame.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(tree_frame, columns=(), show="headings", height=8)
+        self.tree.tag_configure("even", background="#FFFFFF")
+        self.tree.tag_configure("odd", background="#F5F8FC")
         y_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=y_scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
         y_scroll.pack(side="right", fill="y")
 
         # 4. 分析结果
-        result_frame = ttk.LabelFrame(main, text="  4. 分析结果  ", padding=8)
-        result_frame.pack(fill="both", expand=True, pady=5)
+        result_frame = ttk.LabelFrame(
+            main, text=" 04  分析结果与解读 ", padding=(12, 8), style="Card.TLabelframe"
+        )
+        result_frame.pack(fill="both", expand=True, pady=(0, 5))
         text_frame = ttk.Frame(result_frame)
         text_frame.pack(fill="both", expand=True)
         self._text = tk.Text(
@@ -221,7 +240,29 @@ class WorkbenchApp:
             font=("Microsoft YaHei UI", 10),
             wrap="word",
             state="disabled",
+            background="#FBFCFE",
+            foreground="#1E293B",
+            relief="flat",
+            padx=14,
+            pady=12,
+            insertbackground="#0F766E",
+            selectbackground="#CDEFE8",
+            selectforeground="#102A2A",
         )
+        self._text.tag_configure(
+            "result-title",
+            font=("Microsoft YaHei UI", 13, "bold"),
+            foreground="#12304A",
+            spacing3=7,
+        )
+        self._text.tag_configure(
+            "result-section",
+            font=("Microsoft YaHei UI", 10, "bold"),
+            foreground="#0F766E",
+            spacing1=10,
+            spacing3=4,
+        )
+        self._text.tag_configure("result-meta", foreground="#64748B")
         text_scroll = ttk.Scrollbar(
             text_frame, orient="vertical", command=self._text.yview
         )
@@ -232,7 +273,7 @@ class WorkbenchApp:
 
         # 状态栏
         ttk.Label(
-            self.root, textvariable=self.status_var, relief="sunken", anchor="w"
+            self.root, textvariable=self.status_var, style="Status.TLabel", anchor="w"
         ).pack(side="bottom", fill="x")
 
         self._on_method_change()
@@ -349,9 +390,12 @@ class WorkbenchApp:
             key = f"c{index}"
             self.tree.heading(key, text=str(name))
             self.tree.column(key, width=130, anchor="center")
-        for row in frame.head(PREVIEW_ROWS).itertuples(index=False):
+        for row_index, row in enumerate(
+            frame.head(PREVIEW_ROWS).itertuples(index=False)
+        ):
             values = ["" if value is None else str(value) for value in row[: len(columns)]]
-            self.tree.insert("", "end", values=values)
+            tag = "even" if row_index % 2 == 0 else "odd"
+            self.tree.insert("", "end", values=values, tags=(tag,))
 
     def _on_method_change(self, event=None) -> None:
         label = self.method_combo.get()
@@ -554,6 +598,17 @@ class WorkbenchApp:
             f"有效样本量：{input_info.get('n')}",
             f"耗时：{result.get('duration_sec')} 秒",
         ]
+        row_filters = input_info.get("row_filters") or []
+        if row_filters:
+            rendered = []
+            for rule in row_filters:
+                column = rule.get("column_name") or f"第{int(rule.get('column', 0)) + 1}列"
+                value = rule.get("value")
+                rendered.append(
+                    f"{column} {rule.get('operator', '')}"
+                    + (f" {value}" if value not in (None, "") else "")
+                )
+            lines.append("筛选条件：" + "；".join(rendered))
         method_params = result.get("params") or {}
         shown_params = {
             key: value for key, value in method_params.items() if value is not None
@@ -654,8 +709,87 @@ class WorkbenchApp:
             return
         self._text.configure(state="normal")
         self._text.delete("1.0", "end")
-        self._text.insert("end", content)
+        meta_prefixes = (
+            "文件：", "工作表：", "分析列：", "有效样本量：", "耗时：", "筛选条件："
+        )
+        for line in content.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("分析完成：") or stripped == "DOE 试验设计已生成":
+                self._text.insert("end", line + "\n", "result-title")
+            elif stripped.startswith("----------"):
+                self._text.insert("end", line + "\n", "result-section")
+            elif stripped.startswith(meta_prefixes):
+                self._text.insert("end", line + "\n", "result-meta")
+            else:
+                self._text.insert("end", line + "\n")
         self._text.configure(state="disabled")
+
+    def _configure_style(self) -> None:
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("App.TFrame", background="#F3F6FA")
+        style.configure("TFrame", background="#F3F6FA")
+        style.configure(
+            "TLabel", background="#FFFFFF", foreground="#1E293B",
+            font=("Microsoft YaHei UI", 9),
+        )
+        style.configure("Muted.TLabel", background="#FFFFFF", foreground="#526579")
+        style.configure(
+            "Card.TLabelframe", background="#FFFFFF", bordercolor="#D8E1EC",
+            relief="solid", borderwidth=1,
+        )
+        style.configure(
+            "Card.TLabelframe.Label", background="#FFFFFF", foreground="#19344F",
+            font=("Microsoft YaHei UI", 10, "bold"),
+        )
+        style.configure(
+            "TButton", font=("Microsoft YaHei UI", 9), padding=(10, 6),
+            background="#E8EEF5", foreground="#20364D", bordercolor="#D4DEE9",
+        )
+        style.map(
+            "TButton", background=[("active", "#DDE7F1"), ("disabled", "#EDF1F5")],
+            foreground=[("disabled", "#8795A5")],
+        )
+        style.configure(
+            "Primary.TButton", background="#0F766E", foreground="#FFFFFF",
+            bordercolor="#0F766E", font=("Microsoft YaHei UI", 9, "bold"),
+            padding=(13, 7),
+        )
+        style.map(
+            "Primary.TButton",
+            background=[("active", "#0B5D57"), ("disabled", "#9CBAB7")],
+            foreground=[("disabled", "#F5FAF9")],
+        )
+        style.configure("TEntry", padding=5, fieldbackground="#FFFFFF", bordercolor="#CBD5E1")
+        style.configure(
+            "TCombobox", padding=5, fieldbackground="#FFFFFF", background="#FFFFFF",
+            bordercolor="#CBD5E1",
+        )
+        style.map(
+            "TCombobox", fieldbackground=[("readonly", "#FFFFFF")],
+            selectbackground=[("readonly", "#E6F3F1")],
+        )
+        style.configure(
+            "Treeview", rowheight=27, background="#FFFFFF", fieldbackground="#FFFFFF",
+            foreground="#1E293B", bordercolor="#D8E1EC",
+            font=("Microsoft YaHei UI", 9),
+        )
+        style.configure(
+            "Treeview.Heading", background="#EAF0F6", foreground="#31465B",
+            font=("Microsoft YaHei UI", 9, "bold"), padding=(7, 7), relief="flat",
+        )
+        style.map(
+            "Treeview", background=[("selected", "#CDEFE8")],
+            foreground=[("selected", "#123B37")],
+        )
+        style.map("Treeview.Heading", background=[("active", "#DDE7F0")])
+        style.configure(
+            "Status.TLabel", background="#E8EEF5", foreground="#526579",
+            padding=(16, 7), font=("Microsoft YaHei UI", 9),
+        )
 
 
 class DataScopeDialog:

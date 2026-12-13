@@ -1,0 +1,2 @@
+# Optional GUI dependency for the PySide6 desktop workbench.
+PySide6-Essentials==6.12.1

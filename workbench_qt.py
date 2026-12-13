@@ -1,0 +1,1184 @@
+# -*- coding: utf-8 -*-
+"""PySide6 主桌面工作台；复用现有分析核心与报告流程。"""
+from __future__ import annotations
+
+import html
+import math
+import os
+import re
+import sys
+from pathlib import Path
+
+import pandas as pd
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, Signal
+from PySide6.QtGui import QStandardItem, QStandardItemModel
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSplitter,
+    QProgressBar,
+    QSpinBox,
+    QTableView,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src import analysis_core as core  # noqa: E402
+from src import doe_analysis  # noqa: E402
+from src.common import format_metric_value, setup_logging  # noqa: E402
+from src.export import export_report  # noqa: E402
+from src.interpret import format_interpretation_text  # noqa: E402
+
+
+class AnalysisSignals(QObject):
+    finished = Signal(object)
+    failed = Signal(str)
+
+
+class AnalysisWorker(QRunnable):
+    def __init__(self, kwargs):
+        super().__init__()
+        self.kwargs = kwargs
+        self.signals = AnalysisSignals()
+
+    def run(self):
+        try:
+            self.signals.finished.emit(core.run_analysis(**self.kwargs))
+        except Exception as exc:  # noqa: BLE001
+            self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
+class ScopeDialog(QDialog):
+    OPS = ("等于", "不等于", "包含", ">", ">=", "<", "<=", "为空", "非空")
+
+    def __init__(self, df: pd.DataFrame, filters: list[dict], parent=None):
+        super().__init__(parent)
+        self.setStyleSheet(STYLE)
+        self.df = df
+        self.filters = []
+        self.rows = []
+        self.setWindowTitle("筛选本次分析的数据范围")
+        self.resize(760, 430)
+        layout = QVBoxLayout(self)
+        intro = QLabel("多个条件按 AND 合并。应用后，预览、分析和报告都会使用这个范围。")
+        intro.setObjectName("muted")
+        layout.addWidget(intro)
+
+        self.rules_layout = QVBoxLayout()
+        layout.addLayout(self.rules_layout)
+        actions = QHBoxLayout()
+        add_button = QPushButton("＋ 添加条件")
+        add_button.clicked.connect(self.add_row)
+        actions.addWidget(add_button)
+        self.preview_label = QLabel()
+        self.preview_label.setObjectName("muted")
+        actions.addWidget(self.preview_label, 1)
+        layout.addLayout(actions)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.apply_button = buttons.addButton("应用范围", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.clear_button = buttons.addButton("清除条件", QDialogButtonBox.ButtonRole.ResetRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        self.clear_button.clicked.connect(self.clear_rows)
+        layout.addWidget(buttons)
+
+        for rule in filters:
+            self.add_row(rule)
+        self.update_preview()
+
+    def add_row(self, rule=None):
+        wrap = QWidget()
+        row = QHBoxLayout(wrap)
+        row.setContentsMargins(0, 0, 0, 0)
+        column = QComboBox()
+        for index, name in enumerate(self.df.columns):
+            column.addItem(f"{index + 1} · {name}", index)
+        operator = QComboBox()
+        operator.addItems(self.OPS)
+        value = QLineEdit()
+        value.setPlaceholderText("输入筛选值")
+        remove = QPushButton("移除")
+        row.addWidget(column, 3)
+        row.addWidget(operator, 1)
+        row.addWidget(value, 2)
+        row.addWidget(remove)
+        entry = {"widget": wrap, "column": column, "operator": operator, "value": value}
+        self.rows.append(entry)
+        self.rules_layout.addWidget(wrap)
+        if rule:
+            index = int(rule.get("column", 0))
+            column.setCurrentIndex(max(0, min(index, column.count() - 1)))
+            operator.setCurrentText(rule.get("operator", "等于"))
+            value.setText(str(rule.get("value", "")))
+        operator.currentTextChanged.connect(lambda op, field=value: field.setDisabled(op in ("为空", "非空")))
+        remove.clicked.connect(lambda _checked=False, current=entry: self.remove_row(current))
+        value.textChanged.connect(self.update_preview)
+        operator.currentTextChanged.connect(self.update_preview)
+        column.currentIndexChanged.connect(self.update_preview)
+        value.setDisabled(operator.currentText() in ("为空", "非空"))
+
+    def remove_row(self, row):
+        self.rows.remove(row)
+        row["widget"].deleteLater()
+        self.update_preview()
+
+    def clear_rows(self):
+        for row in list(self.rows):
+            self.remove_row(row)
+        self.update_preview()
+
+    def read_filters(self):
+        filters = []
+        for row in self.rows:
+            index = row["column"].currentData()
+            filters.append({
+                "column": index,
+                "column_name": str(self.df.columns[index]),
+                "operator": row["operator"].currentText(),
+                "value": row["value"].text().strip(),
+            })
+        return filters
+
+    def update_preview(self, *_args):
+        try:
+            df = core.apply_row_filters(self.df, self.read_filters())
+            self.preview_label.setText(f"匹配 {len(df):,} / {len(self.df):,} 行")
+            self.preview_label.setStyleSheet("")
+        except core.AnalysisError as exc:
+            self.preview_label.setText(str(exc))
+            self.preview_label.setStyleSheet("color: #B54745")
+
+    def accept(self):
+        try:
+            scoped = core.apply_row_filters(self.df, self.read_filters())
+            if scoped.empty:
+                raise core.AnalysisError("筛选结果为空，请调整条件。")
+            self.filters = self.read_filters()
+        except core.AnalysisError as exc:
+            QMessageBox.warning(self, "筛选条件有误", str(exc))
+            return
+        super().accept()
+
+
+class DesignDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setStyleSheet(STYLE)
+        self.setWindowTitle("生成 DOE 试验设计")
+        self.setMinimumWidth(440)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setVerticalSpacing(12)
+        self.factors = QSpinBox()
+        self.factors.setRange(2, 15)
+        self.factors.setValue(3)
+        form.addRow("因子数", self.factors)
+        runs_wrap = QWidget()
+        runs_layout = QHBoxLayout(runs_wrap)
+        runs_layout.setContentsMargins(0, 0, 0, 0)
+        self.use_runs = QCheckBox("指定运行次数")
+        self.runs = QSpinBox()
+        self.runs.setRange(2, 4096)
+        self.runs.setValue(8)
+        self.runs.setEnabled(False)
+        self.use_runs.toggled.connect(self.runs.setEnabled)
+        runs_layout.addWidget(self.use_runs)
+        runs_layout.addWidget(self.runs)
+        form.addRow("设计大小", runs_wrap)
+        self.replicates = QSpinBox()
+        self.replicates.setRange(1, 50)
+        self.replicates.setValue(1)
+        form.addRow("仿行数", self.replicates)
+        self.center_points = QSpinBox()
+        self.center_points.setRange(0, 50)
+        self.center_points.setValue(0)
+        form.addRow("中心点数", self.center_points)
+        fraction_wrap = QWidget()
+        fraction_layout = QHBoxLayout(fraction_wrap)
+        fraction_layout.setContentsMargins(0, 0, 0, 0)
+        self.use_fraction = QCheckBox("使用部分因子")
+        self.fraction = QSpinBox()
+        self.fraction.setRange(1, 15)
+        self.fraction.setValue(1)
+        self.fraction.setEnabled(False)
+        self.use_fraction.toggled.connect(self.fraction.setEnabled)
+        fraction_layout.addWidget(self.use_fraction)
+        fraction_layout.addWidget(self.fraction)
+        form.addRow("部分因子", fraction_wrap)
+        self.randomize = QCheckBox("随机化运行顺序")
+        self.randomize.setChecked(True)
+        form.addRow("运行顺序", self.randomize)
+        self.seed = QLineEdit()
+        self.seed.setPlaceholderText("留空则使用随机种子")
+        form.addRow("随机种子", self.seed)
+        layout.addLayout(form)
+        layout.addWidget(QLabel("设计生成后会输出可填写响应值的 Excel 运行表。"))
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Ok
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("生成设计")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def values(self):
+        seed_text = self.seed.text().strip()
+        return {
+            "factors": self.factors.value(),
+            "runs": self.runs.value() if self.use_runs.isChecked() else None,
+            "replicates": self.replicates.value(),
+            "center_points": self.center_points.value(),
+            "fraction": self.fraction.value() if self.use_fraction.isChecked() else None,
+            "randomize": self.randomize.isChecked(),
+            "randomize_base": int(seed_text) if seed_text else None,
+        }
+
+
+class ExportDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setStyleSheet(STYLE)
+        self.setWindowTitle("导出分析报告")
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("选择需要生成的报告格式："))
+        self.formats = {}
+        for key, label in (("docx", "Word 文档 (.docx)"), ("xlsx", "Excel 工作簿 (.xlsx)"), ("pdf", "PDF 文档 (.pdf)")):
+            box = QCheckBox(label)
+            box.setChecked(True)
+            self.formats[key] = box
+            layout.addWidget(box)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Ok)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("开始导出")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def selected_formats(self):
+        return [key for key, checkbox in self.formats.items() if checkbox.isChecked()]
+
+
+class DesignWorker(QRunnable):
+    def __init__(self, kwargs):
+        super().__init__()
+        self.kwargs = kwargs
+        self.signals = AnalysisSignals()
+
+    def run(self):
+        try:
+            from src import doe
+
+            self.signals.finished.emit(doe.create_design(**self.kwargs))
+        except Exception as exc:  # noqa: BLE001
+            self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
+class CallableWorker(QRunnable):
+    def __init__(self, function, *args, **kwargs):
+        super().__init__()
+        self.function = function
+        self.args = args
+        self.kwargs = kwargs
+        self.signals = AnalysisSignals()
+
+    def run(self):
+        try:
+            self.signals.finished.emit(self.function(*self.args, **self.kwargs))
+        except Exception as exc:  # noqa: BLE001
+            self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
+class QtWorkbench(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("AI 数据分析工作台")
+        self.resize(1500, 940)
+        self.setMinimumSize(1120, 740)
+        self.file_path: str | None = None
+        self.sheet: str | None = None
+        self.df: pd.DataFrame | None = None
+        self.scope_df: pd.DataFrame | None = None
+        self.row_filters: list[dict] = []
+        self.column_selectors: list[QComboBox] = []
+        self.last_result: dict | None = None
+        self.last_result_kind: str | None = None
+        self.thread_pool = QThreadPool.globalInstance()
+        self.active_worker = None
+        self.current_step = 0
+        self._build_ui()
+
+    def _build_ui(self):
+        root = QWidget()
+        root.setObjectName("appRoot")
+        self.setCentralWidget(root)
+        page = QVBoxLayout(root)
+        page.setContentsMargins(22, 18, 22, 16)
+        page.setSpacing(14)
+
+        header = QFrame()
+        header.setObjectName("header")
+        hbox = QHBoxLayout(header)
+        hbox.setContentsMargins(22, 16, 22, 16)
+        title_block = QVBoxLayout()
+        title = QLabel("AI 数据分析工作台")
+        title.setObjectName("appTitle")
+        subtitle = QLabel("定义数据范围 · 指定变量角色 · 复核分析结果")
+        subtitle.setObjectName("appSubtitle")
+        title_block.addWidget(title)
+        title_block.addWidget(subtitle)
+        hbox.addLayout(title_block, 1)
+        self.status_label = QLabel("选择 Excel 文件开始")
+        self.status_label.setObjectName("headerStatus")
+        hbox.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        page.addWidget(header)
+
+        source = QGroupBox("数据源与分析范围")
+        source_grid = QGridLayout(source)
+        source_grid.setContentsMargins(16, 18, 16, 14)
+        source_grid.setHorizontalSpacing(10)
+        self.file_label = QLabel("尚未选择 Excel 文件")
+        self.file_label.setObjectName("muted")
+        self.file_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.sheet_combo = QComboBox()
+        self.sheet_combo.setMinimumWidth(190)
+        self.sheet_combo.currentTextChanged.connect(self.load_sheet)
+        self.scope_button = QPushButton("筛选数据范围")
+        self.scope_button.setEnabled(False)
+        self.scope_button.clicked.connect(self.open_scope)
+        browse = QPushButton("浏览 Excel")
+        self.browse_button = browse
+        browse.setObjectName("secondaryButton")
+        browse.clicked.connect(self.choose_file)
+        self.design_button = QPushButton("生成 DOE 设计")
+        self.design_button.clicked.connect(self.open_design_dialog)
+        self.doe_analysis_button = QPushButton("DOE 数据分析")
+        self.doe_analysis_button.clicked.connect(self.select_doe_analysis)
+        source_grid.addWidget(QLabel("文件"), 0, 0)
+        source_grid.addWidget(self.file_label, 0, 1, 1, 3)
+        source_grid.addWidget(browse, 0, 4)
+        source_grid.addWidget(self.design_button, 0, 5)
+        source_grid.addWidget(self.doe_analysis_button, 0, 6)
+        source_grid.addWidget(QLabel("工作表"), 1, 0)
+        source_grid.addWidget(self.sheet_combo, 1, 1)
+        source_grid.addWidget(self.scope_button, 1, 2)
+        self.scope_summary = QLabel("全表数据")
+        self.scope_summary.setObjectName("muted")
+        source_grid.addWidget(self.scope_summary, 1, 3, 1, 2)
+        page.addWidget(source)
+
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setMinimumWidth(205)
+        sidebar.setMaximumWidth(245)
+        side_layout = QVBoxLayout(sidebar)
+        side_layout.setContentsMargins(14, 18, 14, 14)
+        side_layout.setSpacing(8)
+        workflow_title = QLabel("工作流程")
+        workflow_title.setObjectName("sideTitle")
+        side_layout.addWidget(workflow_title)
+        step_row = QHBoxLayout()
+        self.step_progress = QProgressBar()
+        self.step_progress.setOrientation(Qt.Orientation.Vertical)
+        self.step_progress.setRange(0, 4)
+        self.step_progress.setValue(0)
+        self.step_progress.setTextVisible(False)
+        self.step_progress.setInvertedAppearance(True)
+        self.step_progress.setFixedSize(10, 220)
+        self.step_progress.setObjectName("sideProgress")
+        step_row.addWidget(self.step_progress, 0)
+        step_labels = QVBoxLayout()
+        step_labels.setSpacing(12)
+        self._step_buttons = []
+        steps = (
+            ("01  选择数据", self._focus_data),
+            ("02  定义范围", self.open_scope),
+            ("03  配置分析", self._focus_analysis),
+            ("04  查看结果", self._focus_results),
+        )
+        for index, (text, callback) in enumerate(steps, start=1):
+            button = QPushButton(text)
+            button.setObjectName("stepButton")
+            button.setCheckable(True)
+            button.setMinimumHeight(40)
+            button.setAccessibleName(text)
+            description = ("选择 Excel 文件与工作表", "查看预览并设置行筛选条件", "选择分析方法和变量角色", "查看结果并导出报告")[index - 1]
+            button.setAccessibleDescription(description)
+            button.setToolTip(description)
+            button.clicked.connect(lambda _checked=False, step=index, action=callback: self._navigate_step(step, action))
+            self._step_buttons.append(button)
+            step_labels.addWidget(button)
+        step_row.addLayout(step_labels, 1)
+        side_layout.addLayout(step_row)
+        self.step_status_label = QLabel()
+        self.step_status_label.setObjectName("stepStatus")
+        self.step_status_label.setWordWrap(True)
+        self.step_status_label.setMinimumHeight(74)
+        side_layout.addWidget(self.step_status_label)
+        side_layout.addSpacing(16)
+        sidebar_note = QLabel("范围、变量和分析参数会随结果一起记录，方便复核与复现。")
+        sidebar_note.setObjectName("muted")
+        sidebar_note.setWordWrap(True)
+        side_layout.addWidget(sidebar_note)
+        side_layout.addStretch(1)
+        self.side_scope_label = QLabel("尚未选择数据")
+        self.side_scope_label.setObjectName("sideInfo")
+        self.side_scope_label.setWordWrap(True)
+        side_layout.addWidget(self.side_scope_label)
+        split.addWidget(sidebar)
+
+        plan = QGroupBox("分析方案")
+        plan.setMinimumWidth(320)
+        plan.setMaximumWidth(430)
+        plan_layout = QVBoxLayout(plan)
+        plan_layout.setContentsMargins(16, 18, 16, 14)
+        form = QFormLayout()
+        form.setVerticalSpacing(12)
+        self.method_combo = QComboBox()
+        self.method_combo.addItems(list(core.METHODS.keys()))
+        self.method_combo.currentTextChanged.connect(self.method_changed)
+        form.addRow("分析方法", self.method_combo)
+        self.selector_form = QFormLayout()
+        self.selector_form.setVerticalSpacing(10)
+        form.addRow(self.selector_form)
+        self.params_edit = QLineEdit()
+        self.params_edit.setPlaceholderText("例如：lsl=44, usl=56")
+        self.params_edit.textChanged.connect(self._configuration_changed)
+        form.addRow("方法参数", self.params_edit)
+        self.alpha_edit = QLineEdit("0.05")
+        self.alpha_edit.setMaximumWidth(100)
+        self.alpha_edit.textChanged.connect(self._configuration_changed)
+        form.addRow("显著性水平 α", self.alpha_edit)
+        plan_layout.addLayout(form)
+        self.method_hint = QLabel()
+        self.method_hint.setObjectName("muted")
+        self.method_hint.setWordWrap(True)
+        plan_layout.addWidget(self.method_hint)
+        self.show_minitab = QCheckBox("显示 Minitab 窗口（调试）")
+        self.show_minitab.toggled.connect(self._configuration_changed)
+        plan_layout.addWidget(self.show_minitab)
+        self.run_button = QPushButton("运行分析")
+        self.run_button.setObjectName("primaryButton")
+        self.run_button.setMinimumHeight(42)
+        self.run_button.setEnabled(False)
+        self.run_button.clicked.connect(self.start_analysis)
+        plan_layout.addWidget(self.run_button)
+        self.validation_label = QLabel("请先导入 Excel 数据，再配置分析方案。")
+        self.validation_label.setObjectName("validationHint")
+        self.validation_label.setWordWrap(True)
+        plan_layout.addWidget(self.validation_label)
+        utility = QHBoxLayout()
+        self.open_report_button = QPushButton("打开报告目录")
+        self.open_report_button.setEnabled(False)
+        self.open_report_button.clicked.connect(self.open_report_dir)
+        self.export_button = QPushButton("导出报告")
+        self.export_button.setEnabled(False)
+        self.export_button.clicked.connect(self.export_all)
+        utility.addWidget(self.open_report_button)
+        utility.addWidget(self.export_button)
+        plan_layout.addLayout(utility)
+        self.task_progress = QProgressBar()
+        self.task_progress.setRange(0, 100)
+        self.task_progress.setValue(0)
+        self.task_progress.setTextVisible(False)
+        self.task_progress.setVisible(False)
+        plan_layout.addWidget(self.task_progress)
+        self.task_state_label = QLabel("就绪")
+        self.task_state_label.setObjectName("muted")
+        plan_layout.addWidget(self.task_state_label)
+        plan_layout.addStretch(1)
+        split.addWidget(plan)
+
+        right = QSplitter(Qt.Orientation.Vertical)
+        preview_box = QGroupBox("当前范围预览")
+        preview_layout = QVBoxLayout(preview_box)
+        self.preview_label = QLabel("选择文件后显示数据预览")
+        self.preview_label.setObjectName("muted")
+        preview_layout.addWidget(self.preview_label)
+        self.table = QTableView()
+        self.table.setAlternatingRowColors(True)
+        self.table.setSortingEnabled(False)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table_model = QStandardItemModel(self)
+        self.table.setModel(self.table_model)
+        preview_layout.addWidget(self.table)
+        right.addWidget(preview_box)
+
+        result_box = QGroupBox("分析结果与解读")
+        result_layout = QVBoxLayout(result_box)
+        self.result_view = QTextBrowser()
+        self.result_view.setOpenExternalLinks(True)
+        self.result_view.setPlaceholderText("运行分析后，统计结果、结论和 AI 解读会显示在这里。")
+        result_layout.addWidget(self.result_view)
+        right.addWidget(result_box)
+        right.setSizes([430, 360])
+        split.addWidget(right)
+        split.setSizes([215, 380, 860])
+        page.addWidget(split, 1)
+
+        self.setStyleSheet(STYLE)
+        for button in self.findChildren(QPushButton):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.method_changed(self.method_combo.currentText())
+        self._configuration_changed()
+        self._update_stepper(0)
+
+    def choose_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 Excel 文件", str(ROOT), "Excel 文件 (*.xlsx *.xlsm)"
+        )
+        if not path:
+            return
+        try:
+            sheets = core.list_sheets(path)
+        except core.AnalysisError as exc:
+            QMessageBox.critical(self, "读取失败", str(exc))
+            return
+        self.file_path = path
+        self.file_label.setText(path)
+        self.sheet = None
+        self.current_step = 0
+        self.df = None
+        self.scope_df = None
+        self.row_filters = []
+        self._clear_current_result()
+        self.table_model.clear()
+        self.run_button.setEnabled(False)
+        self.scope_button.setEnabled(False)
+        self.doe_analysis_button.setEnabled(False)
+        self.sheet_combo.blockSignals(True)
+        self.sheet_combo.clear()
+        self.sheet_combo.addItems(sheets)
+        self.sheet_combo.blockSignals(False)
+        self.sheet_combo.setEnabled(bool(sheets))
+        if sheets:
+            self.load_sheet(sheets[0])
+            self._update_stepper(2)
+        else:
+            self.preview_label.setText("工作簿中没有可读取的工作表")
+            self.status_label.setText("未找到可用工作表")
+            self._update_stepper(0)
+        self._refresh_stepper()
+
+    def load_sheet(self, sheet):
+        if not self.file_path or not sheet:
+            return
+        try:
+            df = core.read_sheet(self.file_path, sheet)
+        except core.AnalysisError as exc:
+            QMessageBox.critical(self, "读取失败", str(exc))
+            return
+        if self.sheet is not None and self.sheet != sheet:
+            self.row_filters = []
+            self._clear_current_result()
+            self._update_stepper(1)
+        self.sheet = sheet
+        self.df = df
+        self.scope_df = core.apply_row_filters(df, self.row_filters)
+        self.scope_button.setEnabled(True)
+        self.doe_analysis_button.setEnabled(True)
+        self.update_scope_view()
+        self.method_changed(self.method_combo.currentText())
+        self._configuration_changed()
+        self._update_stepper(max(self.current_step, 2))
+        self.side_scope_label.setText(f"{len(df):,} 行 · {len(df.columns)} 列")
+        self.status_label.setText(f"数据已加载 · {len(df):,} 行 / {len(df.columns)} 列")
+
+    def update_scope_view(self):
+        if self.scope_df is None:
+            return
+        frame = self.scope_df.head(100)
+        self.table_model.clear()
+        self.table_model.setHorizontalHeaderLabels([str(name) for name in frame.columns])
+        self.table_model.setRowCount(len(frame))
+        self.table_model.setColumnCount(len(frame.columns))
+        for r, values in enumerate(frame.itertuples(index=False, name=None)):
+            for c, value in enumerate(values):
+                text = "" if pd.isna(value) else str(value)
+                item = QStandardItem(text)
+                item.setEditable(False)
+                self.table_model.setItem(r, c, item)
+        self.preview_label.setText(
+            f"显示前 {len(frame):,} 行 · 当前范围 {len(self.scope_df):,} / {len(self.df):,} 行"
+        )
+        self.scope_summary.setText(
+            f"已筛选 {len(self.scope_df):,}/{len(self.df):,} 行" if self.row_filters else f"全表 · {len(self.df):,} 行"
+        )
+        self.populate_selectors()
+        self._refresh_stepper()
+
+    def open_scope(self):
+        if self.df is None:
+            self.status_label.setText("请先选择 Excel 文件")
+            return
+        dialog = ScopeDialog(self.df, self.row_filters, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            filters_changed = dialog.filters != self.row_filters
+            self.row_filters = dialog.filters
+            self.scope_df = core.apply_row_filters(self.df, self.row_filters)
+            if filters_changed:
+                self._clear_current_result()
+            self.update_scope_view()
+            self.side_scope_label.setText(
+                f"范围：{len(self.scope_df):,} / {len(self.df):,} 行"
+            )
+            self._update_stepper(3)
+
+    def method_changed(self, label):
+        method_was_selected = self.sender() is self.method_combo
+        if self.last_result_kind == "analysis":
+            self._invalidate_analysis_result()
+        while self.selector_form.rowCount():
+            self.selector_form.removeRow(0)
+        self.column_selectors = []
+        spec = core.get_method(label)
+        self.method_hint.setText(
+            f"{spec.description}\n引擎：{spec.engine} · 需要 {spec.column_requirement()} 列"
+        )
+        if spec.n_columns is None:
+            self.factor_list = QListWidget()
+            self.factor_list.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
+            self.response_combo = QComboBox()
+            self.selector_form.addRow("因子列（多选）", self.factor_list)
+            self.selector_form.addRow("响应变量", self.response_combo)
+            self.populate_selectors()
+            self.factor_list.itemSelectionChanged.connect(self._configuration_changed)
+            self.response_combo.currentIndexChanged.connect(self._configuration_changed)
+        else:
+            for index in range(spec.n_columns):
+                combo = QComboBox()
+                self.column_selectors.append(combo)
+                role = spec.column_roles[index] if index < len(spec.column_roles) else f"分析列 {index + 1}"
+                self.selector_form.addRow(role, combo)
+            self.populate_selectors()
+            for combo in self.column_selectors:
+                combo.currentIndexChanged.connect(self._configuration_changed)
+
+        defaults = []
+        for key, default, _label in spec.params:
+            if default is None or (isinstance(default, float) and math.isnan(default)):
+                defaults.append(f"{key}=")
+            else:
+                defaults.append(f"{key}={default:g}")
+        self.params_edit.setText(", ".join(defaults))
+        self.params_edit.setEnabled(bool(spec.params))
+        if self.df is not None and method_was_selected:
+            self.current_step = max(self.current_step, 3)
+        self._configuration_changed()
+
+    def populate_selectors(self):
+        if self.df is None:
+            return
+        scope = self.scope_df if self.scope_df is not None else self.df
+        labels = [f"{i + 1} · {name}" for i, name in enumerate(self.df.columns)]
+        if core.get_method(self.method_combo.currentText()).n_columns is None:
+            self.factor_list.clear()
+            self.response_combo.clear()
+            for index, (name, label) in enumerate(zip(self.df.columns, labels)):
+                numeric = pd.to_numeric(scope.iloc[:, index], errors="coerce")
+                if not numeric.notna().any():
+                    continue
+                item = QListWidgetItem(label)
+                item.setData(Qt.ItemDataRole.UserRole, index)
+                self.factor_list.addItem(item)
+                self.response_combo.addItem(label, index)
+            detected = doe_analysis.detect_doe_columns(scope)
+            candidates = set(detected.get("factor_candidates") or [])
+            for i in range(self.factor_list.count()):
+                item = self.factor_list.item(i)
+                name = str(self.df.columns[item.data(Qt.ItemDataRole.UserRole)])
+                if name in candidates:
+                    item.setSelected(True)
+            response_name = detected.get("response")
+            if response_name is not None:
+                index = next((i for i in range(self.response_combo.count()) if str(self.df.columns[self.response_combo.itemData(i)]) == response_name), -1)
+                if index >= 0:
+                    self.response_combo.setCurrentIndex(index)
+        else:
+            used_columns = set()
+            for combo in self.column_selectors:
+                current = combo.currentData()
+                combo.blockSignals(True)
+                combo.clear()
+                combo.addItems(labels)
+                for i, _label in enumerate(labels):
+                    combo.setItemData(i, i, Qt.ItemDataRole.UserRole)
+                if current is not None and 0 <= current < combo.count() and current not in used_columns:
+                    selected = current
+                else:
+                    selected = next((i for i in range(combo.count()) if i not in used_columns), 0)
+                if combo.count():
+                    combo.setCurrentIndex(selected)
+                    used_columns.add(selected)
+                combo.blockSignals(False)
+
+    def _configuration_changed(self, *_args):
+        if self.last_result_kind == "analysis":
+            self._invalidate_analysis_result()
+        if hasattr(self, "run_button") and self.active_worker is None:
+            reason = self._analysis_block_reason()
+            self.run_button.setEnabled(not reason)
+            self.validation_label.setText(
+                "分析方案已就绪，可以运行。" if not reason else reason
+            )
+            self.validation_label.setProperty(
+                "validationState", "ready" if not reason else "blocked"
+            )
+            self.validation_label.style().unpolish(self.validation_label)
+            self.validation_label.style().polish(self.validation_label)
+        self._refresh_stepper()
+
+    def _clear_current_result(self):
+        self.last_result = None
+        self.last_result_kind = None
+        self.result_view.clear()
+        self.open_report_button.setEnabled(False)
+        self.export_button.setEnabled(False)
+
+    def _invalidate_analysis_result(self):
+        self._clear_current_result()
+        self.status_label.setText("分析设置已更改，请重新运行分析")
+        self.task_state_label.setText("当前结果已清除 · 请重新运行分析")
+        self._update_stepper(3 if self.current_step == 4 else self.current_step)
+
+    def _analysis_block_reason(self):
+        if self.df is None:
+            return "请先导入 Excel 数据。"
+        spec = core.get_method(self.method_combo.currentText())
+        if spec.n_columns is None:
+            factors = [
+                self.factor_list.item(i).data(Qt.ItemDataRole.UserRole)
+                for i in range(self.factor_list.count())
+                if self.factor_list.item(i).isSelected()
+            ]
+            response = self.response_combo.currentData()
+            if len(factors) < 2:
+                return "至少选择 2 个数值因子列。"
+            if response is None:
+                return "请选择响应变量。"
+            if response in factors:
+                return "响应变量不能同时作为因子列。"
+        else:
+            if len(self.df.columns) < spec.n_columns:
+                return f"{spec.label}至少需要 {spec.n_columns} 列数据。"
+            columns = [combo.currentData() for combo in self.column_selectors]
+            if any(column is None for column in columns):
+                return "请为每个分析角色选择数据列。"
+            if len(set(columns)) != len(columns):
+                return "分析角色需要选择不同的数据列。"
+        try:
+            alpha = float(self.alpha_edit.text())
+        except (AttributeError, ValueError):
+            return "显著性水平 α 需要是 0 到 1 之间的数字。"
+        if not 0 < alpha < 1:
+            return "显著性水平 α 需要大于 0 且小于 1。"
+        for item in re.split(r"[,，\s]+", self.params_edit.text().strip()):
+            if not item:
+                continue
+            if "=" not in item:
+                return f"方法参数格式错误：{item}（请使用 key=value）。"
+            _key, value = item.split("=", 1)
+            if value.strip():
+                try:
+                    float(value)
+                except ValueError:
+                    return f"方法参数值需要是数字：{item}。"
+        return ""
+
+    def _analysis_configuration_is_valid(self):
+        return not self._analysis_block_reason()
+
+    def _completed_step_count(self):
+        if self.df is None:
+            return 4 if self.last_result is not None else 0
+        if self.last_result is not None:
+            return 4
+        if self._analysis_configuration_is_valid():
+            return 3
+        return 2
+
+    def _refresh_stepper(self):
+        self._update_stepper(self.current_step)
+
+    def start_analysis(self):
+        if not self.file_path or not self.sheet:
+            QMessageBox.warning(self, "缺少数据", "请先选择 Excel 文件和工作表。")
+            return
+        try:
+            alpha = float(self.alpha_edit.text())
+            if not 0 < alpha < 1:
+                raise ValueError
+            spec = core.get_method(self.method_combo.currentText())
+            if spec.n_columns is None:
+                factors = [self.factor_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.factor_list.count()) if self.factor_list.item(i).isSelected()]
+                response = self.response_combo.currentData()
+                if len(factors) < 2 or response is None or response in factors:
+                    raise ValueError("DOE 分析需要至少 2 个因子，且响应列不能同时作为因子。")
+                columns = factors + [response]
+            else:
+                columns = [combo.currentData() for combo in self.column_selectors]
+                if len(set(columns)) != len(columns):
+                    raise ValueError("所选变量列不能重复。")
+            params = {}
+            for item in re.split(r"[,，\s]+", self.params_edit.text().strip()):
+                if not item:
+                    continue
+                if "=" not in item:
+                    raise ValueError(f"参数格式需要 key=value：{item}")
+                key, value = item.split("=", 1)
+                if value.strip():
+                    params[key.strip()] = float(value)
+        except ValueError as exc:
+            QMessageBox.warning(self, "分析设置有误", str(exc) or "显著性水平 α 必须在 0 和 1 之间。")
+            return
+
+        self.run_button.setEnabled(False)
+        self._set_busy("正在分析数据…")
+        worker = AnalysisWorker({
+            "file": self.file_path,
+            "sheet": self.sheet,
+            "columns": columns,
+            "method": spec.label,
+            "alpha": alpha,
+            "visible": self.show_minitab.isChecked(),
+            "params": params,
+            "row_filters": list(self.row_filters),
+        })
+        worker.signals.finished.connect(self.analysis_finished)
+        worker.signals.failed.connect(self.analysis_failed)
+        self.active_worker = worker
+        self.thread_pool.start(worker)
+
+    def analysis_finished(self, result):
+        self.last_result = result
+        self.last_result_kind = "analysis"
+        self.run_button.setEnabled(True)
+        self._set_idle(f"分析完成 · n={result.get('input', {}).get('n', '—')}")
+        metrics = "".join(
+            f"<tr><th>{html.escape(str(name))}</th><td>{html.escape(format_metric_value(value))}</td></tr>"
+            for name, value in (result.get("metrics") or {}).items()
+        )
+        filters = result.get("input", {}).get("row_filters") or []
+        filter_line = ""
+        if filters:
+            rendered_filters = []
+            for rule in filters:
+                column = rule.get("column_name") or f"第{int(rule.get('column', 0)) + 1}列"
+                value = rule.get("value", "")
+                rendered_filters.append(
+                    f"{column} {rule.get('operator', '')} {value}".strip()
+                )
+            filter_line = (
+                "<p><b>筛选范围：</b>"
+                + html.escape("；".join(rendered_filters))
+                + "</p>"
+            )
+        interpretation = format_interpretation_text(result.get("interpretation") or {})
+        self.result_view.setHtml(
+            "<h2>" + html.escape(result.get("method", "分析结果")) + "</h2>"
+            + f"<p><b>样本量：</b>{result.get('input', {}).get('n', '—')}　"
+            + f"<b>耗时：</b>{result.get('duration_sec', '—')} 秒</p>"
+            + filter_line
+            + "<table>" + metrics + "</table>"
+            + "<h3>结论</h3><p>" + html.escape(result.get("conclusion", "")) + "</p>"
+            + ("<h3>AI 解读与建议</h3><p>" + html.escape(interpretation).replace("\n", "<br>") + "</p>" if interpretation else "")
+        )
+        self.open_report_button.setEnabled(True)
+        self.export_button.setEnabled(True)
+        self._update_stepper(4)
+
+    def analysis_failed(self, error):
+        self.run_button.setEnabled(True)
+        self._set_idle("分析失败，可修改方案后重试")
+        self.status_label.setText("分析失败")
+        QMessageBox.critical(self, "分析失败", error)
+
+    def open_report_dir(self):
+        if self.last_result and self.last_result.get("run_dir"):
+            os.startfile(self.last_result["run_dir"])
+
+    def export_all(self):
+        if not self.last_result:
+            return
+        dialog = ExportDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        formats = dialog.selected_formats()
+        if not formats:
+            QMessageBox.warning(self, "未选择格式", "至少选择一种导出格式。")
+            return
+        self._set_busy("正在生成报告文件…")
+        worker = CallableWorker(export_report, self.last_result, formats=formats)
+        worker.signals.finished.connect(self.export_finished)
+        worker.signals.failed.connect(self.export_failed)
+        self.active_worker = worker
+        self.thread_pool.start(worker)
+
+    def open_design_dialog(self):
+        dialog = DesignDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            kwargs = dialog.values()
+        except ValueError as exc:
+            QMessageBox.warning(self, "参数有误", str(exc))
+            return
+        self._set_busy("正在生成 DOE 设计…")
+        worker = DesignWorker(kwargs)
+        worker.signals.finished.connect(self.design_finished)
+        worker.signals.failed.connect(self.operation_failed)
+        self.active_worker = worker
+        self.thread_pool.start(worker)
+
+    def design_finished(self, result):
+        self.last_result = result
+        self.last_result_kind = "doe"
+        self._set_idle("DOE 设计已生成")
+        self.result_view.setHtml(
+            "<h2>DOE 设计已生成</h2>"
+            + "<table>"
+            + "".join(
+                f"<tr><th>{html.escape(str(key))}</th><td>{html.escape(str(value))}</td></tr>"
+                for key, value in (result.get("summary") or {}).items()
+            )
+            + "</table><p><b>因子：</b>"
+            + html.escape("、".join(result.get("factor_names") or []))
+            + "</p><p><b>运行表：</b>"
+            + html.escape(str(result.get("xlsx_path", "")))
+            + "</p><p><b>设计说明：</b>"
+            + html.escape(str(result.get("report_md", "")))
+            + "</p>"
+        )
+        self.open_report_button.setEnabled(True)
+        self.export_button.setEnabled(True)
+        self._update_stepper(4)
+
+    def operation_failed(self, error):
+        self._set_idle("任务失败，可调整参数后重试")
+        QMessageBox.critical(self, "操作失败", error)
+
+    def export_finished(self, paths):
+        self._set_idle("报告导出完成")
+        QMessageBox.information(self, "导出完成", "\n".join(paths.values()))
+
+    def export_failed(self, error):
+        self._set_idle("报告导出失败")
+        QMessageBox.critical(self, "导出失败", error)
+
+    def select_doe_analysis(self):
+        if self.df is None:
+            self.status_label.setText("请先选择 Excel 文件")
+            return
+        self.method_combo.setCurrentText("DOE 试验分析")
+        self._focus_analysis()
+
+    def _set_busy(self, message):
+        self.status_label.setText(message)
+        self.task_state_label.setText(message)
+        self.task_progress.setRange(0, 0)
+        self.task_progress.setVisible(True)
+        self.run_button.setEnabled(False)
+        self.design_button.setEnabled(False)
+        self.export_button.setEnabled(False)
+        self.browse_button.setEnabled(False)
+        self.sheet_combo.setEnabled(False)
+        self.scope_button.setEnabled(False)
+        self.doe_analysis_button.setEnabled(False)
+        self.open_report_button.setEnabled(False)
+        self._set_configuration_enabled(False)
+        for button in self._step_buttons:
+            button.setEnabled(False)
+
+    def _set_idle(self, message):
+        self.status_label.setText(message)
+        self.task_state_label.setText(message)
+        self.task_progress.setRange(0, 100)
+        self.task_progress.setValue(100)
+        self.task_progress.setVisible(True)
+        self.run_button.setEnabled(self._analysis_configuration_is_valid())
+        self.design_button.setEnabled(True)
+        self.export_button.setEnabled(self.last_result is not None)
+        self.browse_button.setEnabled(True)
+        self.sheet_combo.setEnabled(self.sheet_combo.count() > 0)
+        self.scope_button.setEnabled(self.df is not None)
+        self.doe_analysis_button.setEnabled(self.df is not None)
+        self.open_report_button.setEnabled(
+            bool(self.last_result and self.last_result.get("run_dir"))
+        )
+        self._set_configuration_enabled(True)
+        for button in self._step_buttons:
+            button.setEnabled(True)
+        self.active_worker = None
+        self._configuration_changed()
+        QTimer.singleShot(1400, self._hide_finished_progress)
+
+    def _hide_finished_progress(self):
+        if self.active_worker is None:
+            self.task_progress.setVisible(False)
+
+    def _set_configuration_enabled(self, enabled):
+        self.method_combo.setEnabled(enabled)
+        self.alpha_edit.setEnabled(enabled)
+        self.show_minitab.setEnabled(enabled)
+        spec = core.get_method(self.method_combo.currentText())
+        self.params_edit.setEnabled(enabled and bool(spec.params))
+        for combo in self.column_selectors:
+            combo.setEnabled(enabled)
+        if hasattr(self, "factor_list"):
+            self.factor_list.setEnabled(enabled)
+        if hasattr(self, "response_combo"):
+            self.response_combo.setEnabled(enabled)
+
+    def _update_stepper(self, step):
+        self.current_step = max(0, min(4, int(step)))
+        completed = self._completed_step_count()
+        self.step_progress.setValue(completed)
+        labels = ("选择数据", "定义范围", "配置分析", "查看结果")
+        descriptions = (
+            "选择 Excel 文件与工作表。",
+            "预览数据并可选筛选本次分析范围。",
+            "选择分析方法、变量角色和方法参数。",
+            "查看统计结果、结论与报告导出。",
+        )
+        if self.current_step:
+            self.step_status_label.setText(
+                f"当前步骤 {self.current_step}/4 · {labels[self.current_step - 1]}\n"
+                f"{descriptions[self.current_step - 1]}\n"
+                f"已完成 {completed}/4 步"
+            )
+        else:
+            self.step_status_label.setText(f"已完成 {completed}/4 步 · 选择一个步骤继续。")
+        for index, button in enumerate(self._step_buttons, start=1):
+            button.setChecked(index == self.current_step)
+            state = "active" if index == self.current_step else "complete" if index <= completed else "upcoming"
+            button.setProperty("stepState", state)
+            button.style().unpolish(button)
+            button.style().polish(button)
+
+    def _navigate_step(self, step, action):
+        if step > 1 and self.df is None:
+            self.status_label.setText("先选择 Excel 文件，再继续设置分析")
+            self._update_stepper(1)
+            self.browse_button.setFocus()
+            return
+        if step == 4 and self.last_result is None:
+            self.status_label.setText("先完成分析，分析结果会显示在这里")
+            self._update_stepper(3)
+            self.run_button.setFocus()
+            return
+        self._update_stepper(step)
+        self.status_label.setText(
+            ("选择 Excel 文件与工作表", "设置本次分析数据范围", "选择分析方法和变量角色", "查看分析结果与报告")[step - 1]
+        )
+        action()
+
+    def _focus_data(self):
+        self.browse_button.setFocus()
+
+    def _focus_analysis(self):
+        self.method_combo.setFocus()
+
+    def _focus_results(self):
+        self.result_view.setFocus()
+
+    def closeEvent(self, event):
+        if self.active_worker is not None:
+            answer = QMessageBox.question(
+                self,
+                "任务仍在运行",
+                "后台任务仍在运行，关闭窗口可能中断本次操作。确定退出吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+        event.accept()
+
+
+STYLE = """
+QMainWindow { background: #F3F6FA; color: #1E293B; font-family: 'Microsoft YaHei UI'; font-size: 10pt; }
+QWidget { color: #1E293B; font-family: 'Microsoft YaHei UI'; font-size: 10pt; }
+QWidget#appRoot { background: #F3F6FA; }
+QFrame#header { background: #14263D; border-radius: 12px; }
+QFrame#sidebar { background: #FFFFFF; border: 1px solid #D8E1EC; border-radius: 10px; }
+QLabel#sideTitle { color: #19344F; font-size: 12pt; font-weight: 700; padding: 2px 4px 8px 4px; }
+QLabel#sideInfo { color: #31576D; background: #EAF4F3; border: 1px solid #D7EAE7; border-radius: 7px; padding: 9px; }
+QLabel#stepStatus { color: #53697D; background: #F6F9FC; border: 1px solid #E4EBF2; border-radius: 7px; padding: 9px; }
+QLabel#validationHint { color: #8A5A14; background: #FFF8E8; border: 1px solid #F2DFB1; border-radius: 6px; padding: 7px 9px; }
+QLabel#validationHint[validationState="ready"] { color: #176B62; background: #EAF6F3; border-color: #C8E7DE; }
+QLabel#appTitle { background: transparent; color: #F8FAFC; font-size: 21pt; font-weight: 700; }
+QLabel#appSubtitle { background: transparent; color: #B9C9DB; font-size: 10pt; }
+QLabel#headerStatus { color: #D8E6F2; background: #203852; border: 1px solid #35516C; border-radius: 8px; padding: 8px 12px; }
+QLabel#muted { color: #64748B; }
+QGroupBox { background: #FFFFFF; border: 1px solid #D8E1EC; border-radius: 10px; margin-top: 12px; padding-top: 12px; font-weight: 700; color: #19344F; }
+QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 6px; }
+QLineEdit, QComboBox, QListWidget { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px; padding: 7px 9px; selection-background-color: #CDEFE8; }
+QLineEdit:focus, QComboBox:focus, QListWidget:focus { border: 2px solid #2B9B91; }
+QComboBox::drop-down { border: 0; width: 24px; }
+QPushButton { background: #E8EEF5; color: #20364D; border: 1px solid #D4DEE9; border-radius: 7px; padding: 8px 12px; min-height: 18px; }
+QPushButton:hover { background: #DDE7F1; }
+QPushButton:pressed { background: #C8D8E7; padding-top: 9px; padding-bottom: 7px; }
+QPushButton:focus { border: 2px solid #2B9B91; }
+QPushButton:disabled { color: #93A1B0; background: #EDF1F5; }
+QPushButton#stepButton { text-align: left; background: transparent; border: 1px solid transparent; color: #53697D; padding: 10px 9px; }
+QPushButton#stepButton:hover { background: #F1F6FA; border-color: #E1E8EF; }
+QPushButton#stepButton:checked { background: #E9F5F3; border-color: #C7E5E0; color: #0F625C; font-weight: 700; }
+QPushButton#stepButton[stepState="complete"] { color: #0F766E; }
+QPushButton#stepButton[stepState="upcoming"] { color: #8291A1; }
+QPushButton#stepButton:pressed { background: #D8EAE7; }
+QProgressBar#sideProgress { background: #E8EEF5; border: 0; border-radius: 5px; max-width: 10px; }
+QProgressBar#sideProgress::chunk { background: #0F766E; border-radius: 5px; }
+QProgressBar { background: #E8EEF5; border: 0; border-radius: 4px; min-height: 8px; max-height: 8px; }
+QProgressBar::chunk { background: #0F766E; border-radius: 4px; }
+QProgressBar#sideProgress { min-width: 10px; max-width: 10px; min-height: 220px; max-height: 220px; }
+QPushButton#primaryButton { background: #0F766E; color: white; border: 0; font-weight: 700; padding: 10px 14px; }
+QPushButton#primaryButton:hover { background: #0B5D57; }
+QPushButton#secondaryButton { background: #FFFFFF; }
+QTableView { background: #FFFFFF; alternate-background-color: #F5F8FC; border: 1px solid #D8E1EC; border-radius: 6px; gridline-color: #E8EEF4; selection-background-color: #CDEFE8; selection-color: #123B37; }
+QListWidget::item { padding: 6px; border-radius: 4px; }
+QListWidget::item:selected { background: #DDF1EE; color: #123B37; }
+QCheckBox { spacing: 8px; }
+QCheckBox::indicator { width: 17px; height: 17px; }
+QCheckBox::indicator:checked { background: #0F766E; border: 1px solid #0F766E; border-radius: 4px; }
+QCheckBox::indicator:unchecked { background: #FFFFFF; border: 1px solid #A9B7C5; border-radius: 4px; }
+QHeaderView::section { background: #EAF0F6; color: #31465B; padding: 8px; border: 0; border-right: 1px solid #D8E1EC; font-weight: 700; }
+QTextBrowser { background: #FBFCFE; border: 1px solid #E2E8F0; border-radius: 6px; padding: 12px; }
+QSplitter::handle { background: #E3EAF2; width: 5px; height: 5px; }
+"""
+
+
+def main():
+    setup_logging()
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    window = QtWorkbench()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

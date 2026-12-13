@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""兼容旧入口：工作台界面实际在 workbench.py。"""
-from workbench import main
+"""主工作台入口（PySide6）。旧 Tk 界面可从 ai_workbench_tk.py 启动。"""
+from workbench_qt import main
 
 if __name__ == "__main__":
     main()

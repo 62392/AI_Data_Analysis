@@ -46,8 +46,11 @@ C:\AI_Data_Analysis\
 │  ├─ check_pipeline.py    # 端到端真机检查（需 Minitab）
 │  ├─ capture_fixtures.py  # 从真实 Minitab 采集测试样本
 │  └─ fixtures\            # 真实 Minitab 输出样本
-├─ ai_workbench.py         # 桌面 GUI 入口（兼容旧名字）
-├─ workbench.py            # 桌面 GUI 实现
+├─ ai_workbench.py         # PySide6 桌面工作台主入口
+├─ ai_workbench_qt.py      # PySide6 兼容入口
+├─ workbench_qt.py         # Qt 界面与交互层
+├─ ai_workbench_tk.py      # 旧 Tkinter 界面回退入口
+├─ workbench.py            # 旧 Tkinter 界面实现
 ├─ run.py                  # 命令行入口（供 Agent / 自动化调用）
 ├─ mcp_server.py           # MCP server 入口（stdio，供 Claude Code / Desktop 拉起）
 ├─ mcp_config.example.json # MCP 客户端配置示例
@@ -67,14 +70,22 @@ cd C:\AI_Data_Analysis
 .venv\Scripts\python.exe ai_workbench.py
 ```
 
+如当前虚拟环境尚未安装 Qt 界面依赖：
+
+```bat
+.venv\Scripts\python.exe -m pip install -r requirements-qt.txt
+```
+
+主界面使用 PySide6。左侧步骤条可以点击跳转；进度只记录实际完成的配置/分析步骤，单纯浏览步骤不会虚增完成度。分析、DOE 设计和报告导出均显示后台任务状态，任务运行时分析设置会暂时锁定。修改分析方法、变量或参数后，旧分析结果会自动清除；运行按钮会根据数据和设置校验状态启用，并提示需要补齐的内容。顶部可浏览 Excel、生成 DOE 设计或进入 DOE 数据分析。
 流程：浏览 Excel → 选工作表 →（可选）筛选数据行 → 选分析方法与变量角色 → 开始分析。
 「筛选数据范围」支持多个 AND 条件（等于/不等于/包含/比较/空值），可预览命中行数；预览表、分析样本和报告都会使用并记录这个范围。切换工作表或文件会清除筛选条件。
 列选择标签会随分析方法切换为 X/Y、响应/分组、部件/操作员/测量值等语义角色；结果报告也会保留实际使用的筛选条件。
-双列方法（相关性、回归、t 检验、方差分析）会自动启用"数据列 2"下拉框；单列方法自动禁用。
+方法切换后，输入列按 X/Y、响应/分组等语义角色动态显示；不适用的变量选择不会占用界面空间。
 带参数的方法（如单样本 t 检验的 μ0）会启用"参数"输入框并带默认值（格式 `key=value`）。
 文本分组列在列下拉框中显示为"分类，N 类"，可直接用于方差分析。
 完成后结果区显示统计量与结论，点「打开报告目录」可看图表和 `report.md`；
 点「导出报告」可把当前结果导出为 Word / Excel / PDF（可多选）。
+主入口为 `.venv\Scripts\python.exe ai_workbench.py`；`ai_workbench_qt.py` 保留为兼容入口。旧版 Tkinter 界面仍可用 `.venv\Scripts\python.exe ai_workbench_tk.py` 启动。
 
 ### 2. 命令行（Agent / 自动化用）
 
@@ -478,7 +489,7 @@ GUI 的方法下拉框、数据列启用逻辑、参数输入框和 CLI 的 `--m
 ## 测试
 
 ```bat
-:: 全部单元测试（141 项，秒级，不需要 Minitab；含数据行筛选、SPC 判异、MSA、DOE 设计/分析、报告导出、MCP、AI 解读）
+:: 全部单元测试（146 项，秒级，不需要 Minitab；含 Qt 工作台交互、数据筛选、SPC 判异、MSA、DOE、报告导出、MCP、AI 解读）
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 
 :: 端到端真机检查（会启动 Minitab，约 10–20 秒）
@@ -487,8 +498,11 @@ GUI 的方法下拉框、数据列启用逻辑、参数输入框和 CLI 的 `--m
 :: 重新采集真实输出样本（Minitab 升级后跑一次）
 .venv\Scripts\python.exe tests\capture_fixtures.py
 
-:: GUI 冒烟测试（建窗口、验证列切换与导出入口，然后销毁）
+:: 旧 Tk 界面冒烟测试（建窗口、验证列切换与导出入口，然后销毁）
 .venv\Scripts\python.exe workbench.py --smoke
+
+:: Qt 主工作台交互测试也包含在上面的 unittest 套件中
+.venv\Scripts\python.exe -m unittest tests.test_qt_workbench -v
 ```
 
 ---
