@@ -634,3 +634,123 @@ def gage_rr_figure(
     ax.legend(fontsize=8, title="操作员")
 
     return _save(fig, out_path)
+
+
+def _level_tick(level: float) -> str:
+    if level < 0:
+        return "低 (-1)"
+    if level > 0:
+        return "高 (+1)"
+    return "中心 (0)"
+
+
+def doe_pareto_figure(items, threshold: float, meta: dict, out_path) -> str:
+    """效应 Pareto 图：按绝对值排序的条形图 + 显著性参考线。
+
+    ``items`` 为 ``[(项, 效应或 |t|), ...]``；超过 ``threshold`` 的项标红。
+    """
+    points = sorted(items, key=lambda item: item[1])
+    labels = [str(label) for label, _ in points]
+    values = [float(value) for _, value in points]
+    colors = [COLOR_ACCENT if value >= threshold else COLOR_MAIN for value in values]
+    height = max(3.2, 0.36 * len(points) + 1.4)
+    fig, ax = plt.subplots(figsize=(9, height))
+    bars = ax.barh(labels, values, color=colors, height=0.62)
+    ax.axvline(
+        threshold,
+        color=COLOR_ACCENT,
+        linestyle="--",
+        linewidth=1.4,
+        label=meta.get("threshold_label", "显著性界限"),
+    )
+    for bar, value in zip(bars, values):
+        ax.text(
+            value,
+            bar.get_y() + bar.get_height() / 2,
+            f" {value:.3g}",
+            va="center",
+            fontsize=8,
+        )
+    ax.set_xlabel(meta.get("x_label", "标准化效应"))
+    ax.set_ylabel("模型项")
+    ax.set_title(
+        f"{meta.get('title', '效应 Pareto 图')} · {meta.get('response_name', '响应')}",
+        fontsize=12,
+    )
+    ax.legend(loc="lower right", fontsize=8)
+    ax.grid(axis="y", visible=False)
+    return _save(fig, out_path)
+
+
+def doe_main_effects_figure(levels: dict, meta: dict, out_path) -> str:
+    """主效应图：每个因子一格，显示 -1/0/+1 水平上的响应均值。"""
+    names = list(levels)
+    count = len(names)
+    cols = min(3, count)
+    rows = (count + cols - 1) // cols
+    fig, axes = plt.subplots(
+        rows, cols, figsize=(4.2 * cols, 3.1 * rows), squeeze=False
+    )
+    for ax, name in zip(axes.flat, names):
+        points = sorted(levels[name].items())
+        xs = [point[0] for point in points]
+        ys = [point[1] for point in points]
+        ax.plot(xs, ys, marker="o", markersize=6, color=COLOR_MAIN, linewidth=1.8)
+        ax.set_xticks(xs)
+        ax.set_xticklabels([_level_tick(level) for level in xs])
+        ax.set_title(str(name), fontsize=11)
+        ax.set_xlabel("编码水平")
+        ax.set_ylabel(meta.get("response_name", "响应"))
+        grand_mean = meta.get("grand_mean")
+        if grand_mean is not None:
+            ax.axhline(grand_mean, color="#888888", linestyle=":", linewidth=1)
+    for ax in list(axes.flat)[count:]:
+        ax.set_visible(False)
+    fig.suptitle(
+        f"{meta.get('title', '主效应图')} · {meta.get('response_name', '响应')}",
+        fontsize=12,
+    )
+    return _save(fig, out_path)
+
+
+def doe_interactions_figure(interactions: dict, meta: dict, out_path) -> str:
+    """交互作用图：每个因子对一个子图，两条线分别是另一因子的低/高水平。"""
+    names = list(interactions)
+    count = len(names)
+    cols = min(2, count)
+    rows = (count + cols - 1) // cols
+    fig, axes = plt.subplots(
+        rows, cols, figsize=(5.2 * cols, 3.6 * rows), squeeze=False
+    )
+    line_colors = [COLOR_MAIN, COLOR_ACCENT]
+    for ax, name in zip(axes.flat, names):
+        data = interactions[name]
+        b_levels = sorted({b for (_, b) in data})
+        for color, b_level in zip(line_colors, b_levels):
+            points = sorted(
+                (a, value) for (a, b), value in data.items() if b == b_level
+            )
+            if not points:
+                continue
+            ax.plot(
+                [point[0] for point in points],
+                [point[1] for point in points],
+                marker="o",
+                markersize=5,
+                linewidth=1.6,
+                color=color,
+                label=f"另一因子 {_level_tick(b_level)}",
+            )
+        ax.set_xticks([-1.0, 1.0])
+        ax.set_xticklabels(["低 (-1)", "高 (+1)"])
+        ax.set_title(str(name), fontsize=11)
+        ax.set_xlabel("第一个因子的编码水平")
+        ax.set_ylabel(meta.get("response_name", "响应"))
+        ax.legend(fontsize=8)
+    for ax in list(axes.flat)[count:]:
+        ax.set_visible(False)
+    fig.suptitle(
+        f"{meta.get('title', '交互作用图')} · {meta.get('response_name', '响应')}",
+        fontsize=12,
+    )
+    return _save(fig, out_path)

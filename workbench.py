@@ -31,6 +31,7 @@ import pandas as pd  # noqa: E402
 
 from src import analysis_core as core  # noqa: E402
 from src import doe  # noqa: E402
+from src import doe_analysis  # noqa: E402
 from src.common import format_metric_value, setup_logging  # noqa: E402
 from src.interpret import format_interpretation_text  # noqa: E402
 
@@ -96,6 +97,9 @@ class WorkbenchApp:
         ttk.Button(file_frame, text="生成 DOE 设计", command=self.open_doe_dialog).pack(
             side="right", padx=6
         )
+        ttk.Button(
+            file_frame, text="DOE 数据分析", command=self.open_doe_analysis_dialog
+        ).pack(side="right", padx=6)
 
         # 2. 分析设置
         setting = ttk.LabelFrame(main, text="  2. 分析设置  ", padding=10)
@@ -303,14 +307,21 @@ class WorkbenchApp:
             spec = core.get_method(label)
         except KeyError:
             return
-        if spec.n_columns >= 2:
-            self.column2_combo.configure(state="readonly")
-        else:
+        if spec.n_columns is None:
+            # 可变列数方法（DOE 分析）通过独立对话框选列
+            self.column_combo.configure(state="disabled")
             self.column2_combo.configure(state="disabled")
-        if spec.n_columns >= 3:
-            self.column3_combo.configure(state="readonly")
-        else:
             self.column3_combo.configure(state="disabled")
+        else:
+            self.column_combo.configure(state="readonly")
+            if spec.n_columns >= 2:
+                self.column2_combo.configure(state="readonly")
+            else:
+                self.column2_combo.configure(state="disabled")
+            if spec.n_columns >= 3:
+                self.column3_combo.configure(state="readonly")
+            else:
+                self.column3_combo.configure(state="disabled")
 
         if spec.params:
             self.param_entry.configure(state="normal")
@@ -335,7 +346,7 @@ class WorkbenchApp:
             self.param_hint_var.set("（该方法无需额外参数）")
 
         self.method_hint_var.set(
-            f"{spec.description}（引擎：{spec.engine}，需要 {spec.n_columns} 列）"
+            f"{spec.description}（引擎：{spec.engine}，需要 {spec.column_requirement()}）"
         )
 
     # ------------------------------------------------------------------
@@ -346,6 +357,17 @@ class WorkbenchApp:
             return
         if not self._file or not self._sheet:
             messagebox.showwarning("提示", "请先选择 Excel 文件和工作表")
+            return
+
+        method = self.method_combo.get()
+        try:
+            spec = core.get_method(method)
+        except KeyError as exc:
+            messagebox.showerror("提示", str(exc))
+            return
+        if spec.n_columns is None:
+            # 可变列数方法（DOE 分析）改用专用对话框选因子与响应列
+            self.open_doe_analysis_dialog()
             return
 
         label = self.column_combo.get()
@@ -360,13 +382,6 @@ class WorkbenchApp:
             return
         if not 0.0 < alpha < 1.0:
             messagebox.showwarning("提示", "显著性水平 α 必须在 0 和 1 之间")
-            return
-
-        method = self.method_combo.get()
-        try:
-            spec = core.get_method(method)
-        except KeyError as exc:
-            messagebox.showerror("提示", str(exc))
             return
 
         combos = [self.column_combo, self.column2_combo, self.column3_combo]
@@ -519,6 +534,12 @@ class WorkbenchApp:
 
     def open_doe_dialog(self) -> None:
         DoEDesignDialog(self)
+
+    def open_doe_analysis_dialog(self) -> None:
+        if not self._file:
+            messagebox.showwarning("提示", "请先选择 Excel 文件")
+            return
+        DoEAnalysisDialog(self)
 
     def show_doe_result(self, result: dict) -> None:
         self._last_run_dir = result.get("run_dir")
@@ -696,6 +717,215 @@ class DoEDesignDialog:
             )
 
 
+class DoEAnalysisDialog:
+    """DOE 数据分析对话框：选择响应列与因子列，复用分析核心。"""
+
+    def __init__(self, app: WorkbenchApp):
+        self.app = app
+        self.window = tk.Toplevel(app.root)
+        self.window.title("DOE 数据分析")
+        self.window.geometry("680x560")
+        self.window.transient(app.root)
+        self.window.grab_set()
+
+        self.sheet_var = tk.StringVar()
+        self.response_var = tk.StringVar()
+        self.status_var = tk.StringVar(
+            value="选择 2 个以上因子列和 1 个响应列；因子列在前、响应列在最后。"
+        )
+        self._df: pd.DataFrame | None = None
+        self._label_to_name: dict[str, str] = {}
+        self._result = None
+        self._button: ttk.Button | None = None
+        self._build()
+        self._load_sheet()
+
+    def _build(self) -> None:
+        frame = ttk.Frame(self.window, padding=14)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(frame, text="工作表：").grid(
+            row=0, column=0, sticky="e", padx=6, pady=5
+        )
+        self.sheet_combo = ttk.Combobox(
+            frame, textvariable=self.sheet_var, state="readonly", width=34
+        )
+        self.sheet_combo.grid(
+            row=0, column=1, columnspan=2, sticky="w", padx=6, pady=5
+        )
+        self.sheet_combo.bind("<<ComboboxSelected>>", self._load_sheet)
+
+        ttk.Label(frame, text="响应列：").grid(
+            row=1, column=0, sticky="e", padx=6, pady=5
+        )
+        self.response_combo = ttk.Combobox(
+            frame, textvariable=self.response_var, state="readonly", width=34
+        )
+        self.response_combo.grid(
+            row=1, column=1, columnspan=2, sticky="w", padx=6, pady=5
+        )
+
+        ttk.Label(frame, text="因子列（Ctrl / Shift 多选）：").grid(
+            row=2, column=0, columnspan=3, sticky="w", padx=6, pady=(10, 2)
+        )
+        list_frame = ttk.Frame(frame)
+        list_frame.grid(row=3, column=0, columnspan=3, sticky="nsew", padx=6)
+        self.factor_list = tk.Listbox(
+            list_frame, selectmode=tk.MULTIPLE, exportselection=False, height=14
+        )
+        scroll = ttk.Scrollbar(
+            list_frame, orient="vertical", command=self.factor_list.yview
+        )
+        self.factor_list.configure(yscrollcommand=scroll.set)
+        self.factor_list.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        ttk.Label(
+            frame, textvariable=self.status_var, foreground="#555555", wraplength=620
+        ).grid(row=4, column=0, columnspan=3, sticky="w", padx=6, pady=(8, 4))
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=5, column=0, columnspan=3, sticky="e", padx=6, pady=6)
+        ttk.Button(buttons, text="取消", command=self.window.destroy).pack(
+            side="right", padx=6
+        )
+        self._button = ttk.Button(buttons, text="开始分析", command=self.run)
+        self._button.pack(side="right", padx=6)
+
+        frame.columnconfigure(2, weight=1)
+        frame.rowconfigure(3, weight=1)
+
+    def _load_sheet(self, event=None) -> None:
+        try:
+            sheets = core.list_sheets(self.app._file)
+        except core.AnalysisError as exc:
+            messagebox.showerror("读取失败", str(exc), parent=self.window)
+            return
+        self.sheet_combo["values"] = sheets
+        if not self.sheet_var.get() and sheets:
+            self.sheet_var.set(
+                self.app._sheet if self.app._sheet in sheets else sheets[0]
+            )
+        sheet = self.sheet_var.get()
+        try:
+            df = core.read_sheet(self.app._file, sheet)
+        except core.AnalysisError as exc:
+            messagebox.showerror("读取失败", str(exc), parent=self.window)
+            return
+
+        self._df = df
+        info = doe_analysis.detect_doe_columns(df)
+        self._label_to_name = {}
+        items = []
+        for index in range(df.shape[1]):
+            name = str(df.columns[index])
+            numeric = pd.to_numeric(df.iloc[:, index], errors="coerce")
+            if int(numeric.notna().sum()) == 0:
+                continue
+            levels = int(numeric.dropna().nunique())
+            label = f"{index + 1} - {name}（{levels} 个水平）"
+            items.append(label)
+            self._label_to_name[label] = name
+
+        self.factor_list.delete(0, "end")
+        for item in items:
+            self.factor_list.insert("end", item)
+
+        candidates = set(info.get("factor_candidates") or [])
+        selected = 0
+        for position, label in enumerate(items):
+            if self._label_to_name[label] in candidates:
+                self.factor_list.selection_set(position)
+                selected += 1
+
+        self.response_combo["values"] = items
+        response_name = info.get("response")
+        response_label = next(
+            (label for label in items if self._label_to_name[label] == response_name),
+            items[-1] if items else "",
+        )
+        self.response_var.set(response_label)
+        self.status_var.set(
+            f"工作表 {sheet}：{len(items)} 个数值列，已自动选中 {selected} 个编码因子。"
+            "请确认因子与响应列后开始分析。"
+        )
+
+    def run(self) -> None:
+        sheet = self.sheet_var.get()
+        response_name = self._label_to_name.get(self.response_var.get())
+        if not response_name:
+            messagebox.showwarning("提示", "请选择响应列", parent=self.window)
+            return
+        selected = [
+            self._label_to_name[self.factor_list.get(index)]
+            for index in self.factor_list.curselection()
+        ]
+        if len(selected) < 2:
+            messagebox.showwarning(
+                "提示", "请至少选择 2 个因子列", parent=self.window
+            )
+            return
+        if response_name in selected:
+            messagebox.showwarning(
+                "提示", "响应列不能同时作为因子列", parent=self.window
+            )
+            return
+        try:
+            alpha = float(self.app.alpha_var.get())
+        except ValueError:
+            messagebox.showwarning(
+                "提示", "显著性水平 α 必须是数字", parent=self.window
+            )
+            return
+        if not 0.0 < alpha < 1.0:
+            messagebox.showwarning(
+                "提示", "显著性水平 α 必须在 0 和 1 之间", parent=self.window
+            )
+            return
+
+        if self._button is not None:
+            self._button.configure(state="disabled")
+        self.status_var.set("正在分析，请稍候...")
+        kwargs = {
+            "file": self.app._file,
+            "sheet": sheet,
+            "columns": selected + [response_name],
+            "method": "DOE 试验分析",
+            "alpha": alpha,
+            "visible": self.app.visible_var.get(),
+        }
+        threading.Thread(target=self._worker, args=(kwargs,), daemon=True).start()
+        self.window.after(200, self._poll)
+
+    def _worker(self, kwargs) -> None:
+        try:
+            self._result = ("ok", core.run_analysis(**kwargs))
+        except Exception as exc:  # noqa: BLE001
+            self._result = ("err", exc)
+
+    def _poll(self) -> None:
+        if not self.window.winfo_exists():
+            return
+        if self._result is None:
+            self.window.after(200, self._poll)
+            return
+        kind, payload = self._result
+        if kind == "ok":
+            self.app._show_result(payload)
+            self.app.status_var.set("DOE 分析完成")
+            self.window.destroy()
+        else:
+            self._result = None
+            if self._button is not None:
+                self._button.configure(state="normal")
+            self.status_var.set("分析失败，请检查数据与因子选择。")
+            messagebox.showerror(
+                "分析失败",
+                f"{type(payload).__name__}\n\n{payload}",
+                parent=self.window,
+            )
+
+
 def main(argv=None) -> None:
     setup_logging()
     argv = list(sys.argv if argv is None else argv)
@@ -757,6 +987,13 @@ def main(argv=None) -> None:
             assert str(app.column3_combo["state"]) == "readonly", "Gage R&R 应启用第三列"
             assert str(app.param_entry["state"]) == "normal", "Gage R&R 应启用参数输入框"
             assert "studyvar" in app.param_var.get(), "Gage R&R 参数应包含 studyvar"
+            app.method_combo.set("DOE 试验分析")
+            app._on_method_change()
+            assert str(app.column_combo["state"]) == "disabled", "DOE 分析应禁用主界面列选择"
+            assert "3–12 列" in app.method_hint_var.get(), "DOE 分析提示应显示列数范围"
+            app.method_combo.set("描述性统计")
+            app._on_method_change()
+            assert str(app.column_combo["state"]) == "readonly", "切回单列方法应恢复列选择"
         root.destroy()
         print("GUI 冒烟测试通过（1/2/3 列、参数、分类列切换）")
         return

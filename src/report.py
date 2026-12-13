@@ -100,6 +100,28 @@ def render_markdown(result: dict, run_dir: Path) -> str:
         lines.append(result["conclusion"])
         lines.append("")
 
+    tables = result.get("tables") or []
+    if tables:
+        lines.append("## 详细结果")
+        lines.append("")
+        for table in tables:
+            title = table.get("title") or ""
+            columns = table.get("columns") or []
+            rows = table.get("rows") or []
+            if title:
+                lines.append(f"### {title}")
+                lines.append("")
+            if columns:
+                lines.append("| " + " | ".join(str(column) for column in columns) + " |")
+                lines.append("| " + " | ".join("---" for _ in columns) + " |")
+                for row in rows:
+                    cells = [
+                        "—" if value is None or value == "" else format_metric_value(value)
+                        for value in row
+                    ]
+                    lines.append("| " + " | ".join(cells) + " |")
+                lines.append("")
+
     interpretation = result.get("interpretation") or {}
     if interpretation:
         lines.append("## AI 解读与建议")

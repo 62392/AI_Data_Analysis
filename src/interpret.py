@@ -493,6 +493,72 @@ def _gage_rr_rule(result, metrics):
     return {"summary": summary, "highlights": highlights, "advice": advice}
 
 
+def _doe_rule(result, metrics):
+    r2 = _num(metrics, "R²")
+    adj_r2 = _num(metrics, "调整 R²")
+    significant = metrics.get("显著项") or []
+    if isinstance(significant, str):
+        significant = [significant] if significant else []
+    significant = [item for item in significant if item and item != "无"]
+    top_effects = metrics.get("效应排序（前 3）") or []
+    curvature = str(metrics.get("曲率检验") or "")
+    lack_of_fit = str(metrics.get("失拟检验") or "")
+    alpha = result.get("alpha", 0.05)
+
+    if r2 is None:
+        fit_text = "模型拟合度无法计算"
+    elif r2 >= 0.9:
+        fit_text = f"模型解释了约 {r2 * 100:.1f}% 的响应变异"
+    elif r2 >= 0.7:
+        fit_text = f"模型解释了约 {r2 * 100:.1f}% 的响应变异，拟合程度中等"
+    else:
+        fit_text = f"模型只解释了约 {r2 * 100:.1f}% 的响应变异，拟合程度偏低"
+
+    if significant:
+        summary = (
+            f"DOE 分析：{fit_text}；在 α={alpha} 下显著项为"
+            f" {'、'.join(significant)}。"
+        )
+    else:
+        summary = f"DOE 分析：{fit_text}；在 α={alpha} 下没有显著项。"
+
+    highlights = [str(item) for item in top_effects[:3]]
+    if r2 is not None:
+        highlights.append(f"R² = {_fmt(r2)}，调整 R² = {_fmt(adj_r2)}")
+    if "曲率显著" in curvature:
+        highlights.append("中心点曲率检验显著，响应在试验中心附近可能存在弯曲")
+    elif "无中心点" in curvature:
+        highlights.append("未设置中心点，无法检验曲率")
+    if "失拟检验 P" in lack_of_fit and "≤" in lack_of_fit:
+        highlights.append("失拟检验显著，模型可能遗漏了重要项")
+    elif "无重复运行" in lack_of_fit:
+        highlights.append("没有仿行，无法估计纯误差与失拟")
+
+    advice = []
+    if significant:
+        advice.append(
+            f"优先针对显著项 {'、'.join(significant)} 做参数优化；"
+            "不显著项可在后续试验中固定到低成本水平以减少运行。"
+        )
+    else:
+        advice.append(
+            "没有显著效应：先确认响应测量精度和试验范围是否足够，"
+            "必要时增大因子水平差或降低噪声后再做试验。"
+        )
+    if "曲率显著" in curvature:
+        advice.append(
+            "曲率显著说明线性模型不足，建议加入中心点扩展为响应面设计（RSM），"
+            "拟合二阶模型寻找最优区域。"
+        )
+    if "失拟检验 P" in lack_of_fit and "≤" in lack_of_fit:
+        advice.append(
+            "失拟显著：检查是否遗漏交互项或存在异常点，必要时增加仿行/中心点，"
+            "或缩小结论的适用范围。"
+        )
+    advice.append("结论只在试验覆盖的因子范围内有效，外推到范围外需要额外验证。")
+    return {"summary": summary, "highlights": highlights, "advice": advice}
+
+
 _RULES = {
     "描述性统计": _describe_rule,
     "正态性检验": _normality_rule,
@@ -506,6 +572,7 @@ _RULES = {
     "控制图（Xbar-R）": _control_chart_rule,
     "控制图（I-MR）": _control_chart_rule,
     "测量系统分析（Gage R&R）": _gage_rr_rule,
+    "DOE 试验分析": _doe_rule,
 }
 
 

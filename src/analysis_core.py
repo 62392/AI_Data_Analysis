@@ -163,6 +163,9 @@ def supported_methods() -> list[dict]:
             "label": spec.label,
             "engine": spec.engine,
             "n_columns": spec.n_columns,
+            "min_columns": spec.min_columns,
+            "max_columns": spec.max_columns,
+            "column_requirement": spec.column_requirement(),
             "description": spec.description,
             "params": [
                 {
@@ -213,7 +216,13 @@ def run_analysis(
         raise AnalysisError(f"显著性水平 α 必须在 (0, 1) 之间，当前为 {alpha}")
 
     column_list = list(columns) if isinstance(columns, (list, tuple)) else [columns]
-    if len(column_list) != spec.n_columns:
+    if spec.n_columns is None:
+        if not spec.min_columns <= len(column_list) <= spec.max_columns:
+            raise AnalysisError(
+                f"方法 {spec.label} 需要 {spec.column_requirement()}，"
+                f"实际选择了 {len(column_list)} 列"
+            )
+    elif len(column_list) != spec.n_columns:
         raise AnalysisError(
             f"方法 {spec.label} 需要 {spec.n_columns} 列，实际选择了 {len(column_list)} 列"
         )
@@ -306,6 +315,7 @@ def run_analysis(
         "metrics": payload.get("metrics", {}),
         "conclusion": payload.get("conclusion", ""),
         "charts": payload.get("charts", []),
+        "tables": payload.get("tables", []),
         "raw_log": None,
         "started_at": started_at,
         "finished_at": now_iso(),

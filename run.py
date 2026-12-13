@@ -39,7 +39,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--column",
         action="append",
         default=None,
-        help="分析列：列名或 1 基序号；需要多列的方法可重复传入",
+        help="分析列：列名或 1 基序号；需要多列的方法可重复传入"
+        "（DOE 分析：因子列在前，响应列放最后）",
     )
     parser.add_argument("--method", default="描述性统计", help="分析方法名称（见 --list-methods）")
     parser.add_argument("--alpha", type=float, default=0.05, help="显著性水平，默认 0.05")
@@ -82,7 +83,10 @@ def build_parser() -> argparse.ArgumentParser:
 def _print_methods() -> None:
     print("可用分析方法：")
     for info in core.supported_methods():
-        print(f"  - {info['label']}（{info['engine']}，需要 {info['n_columns']} 列）")
+        print(
+            f"  - {info['label']}（{info['engine']}，"
+            f"需要 {info['column_requirement']}）"
+        )
         print(f"      {info['description']}")
         if info.get("params"):
             parts = []
@@ -126,6 +130,18 @@ def _print_human(result: dict) -> None:
         print(f"{name}：{format_metric_value(value)}")
     print("-" * 56)
     print("结论：" + (result.get("conclusion") or ""))
+    for table in result.get("tables") or []:
+        print("-" * 56)
+        print(table.get("title") or "详细结果")
+        columns = table.get("columns") or []
+        if columns:
+            print("  " + " | ".join(str(column) for column in columns))
+            for row in table.get("rows") or []:
+                cells = [
+                    "—" if value is None or value == "" else format_metric_value(value)
+                    for value in row
+                ]
+                print("  " + " | ".join(cells))
     interpretation_text = format_interpretation_text(result.get("interpretation") or {})
     if interpretation_text:
         print("-" * 56)

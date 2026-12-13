@@ -28,6 +28,7 @@ from scipy import stats as scipy_stats
 from . import charts
 from . import spc
 from .common import fmt_num
+from .doe_analysis import run_doe_analysis
 
 log = logging.getLogger(__name__)
 
@@ -36,7 +37,8 @@ log = logging.getLogger(__name__)
 class MethodSpec:
     label: str
     engine: str  # "minitab" | "python"
-    n_columns: int
+    # 固定列数；None 表示可变列数（由 min_columns / max_columns 约束）
+    n_columns: int | None
     runner: Callable
     description: str = ""
     # 列类型：空元组表示全部按数值处理；ANOVA 用 ("numeric", "category")
@@ -44,6 +46,15 @@ class MethodSpec:
     # 方法参数：(键, 默认值, 中文标签)，CLI 用 --param key=value 传入。
     # 默认值为 None 表示必填；为 NaN 表示可选（不传则不使用）。
     params: tuple[tuple[str, float | None, str], ...] = ()
+    # 可变列数方法的列数范围（n_columns 为 None 时生效）
+    min_columns: int = 1
+    max_columns: int = 12
+
+    def column_requirement(self) -> str:
+        """给 CLI / GUI 展示的列数要求。"""
+        if self.n_columns is not None:
+            return f"{self.n_columns} 列"
+        return f"{self.min_columns}–{self.max_columns} 列"
 
 
 def _small_sample_note(n: int) -> str:
@@ -1108,6 +1119,17 @@ METHODS: dict[str, MethodSpec] = {
         params=(("studyvar", 6.0, "研究变异倍数"),),
         description="Minitab GAGERR（ANOVA 法）：长表 3 列（部件、操作员、测量值），"
         "输出 %GRR、重复性/再现性、可区分类别数 NDC，生成方差分量/操作员/部件均值三联图。",
+    ),
+    "DOE 试验分析": MethodSpec(
+        label="DOE 试验分析",
+        engine="python",
+        n_columns=None,
+        min_columns=3,
+        max_columns=12,
+        runner=run_doe_analysis,
+        description="2 水平全因子/部分因子设计分析（Python OLS）：因子列在前、响应列在最后，"
+        "自动编码 ±1/0 因子，输出效应、ANOVA、曲率与失拟检验，"
+        "生成 Pareto、主效应与交互作用图。",
     ),
 }
 

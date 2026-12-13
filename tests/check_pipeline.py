@@ -228,7 +228,44 @@ def main() -> int:
         check(Path(design["xlsx_path"]).exists(), "DOE 设计 Excel 已生成")
         check(Path(design["report_md"]).exists(), "DOE 设计说明已生成")
 
-        # 9) 异常输入
+        # 9) DOE 数据分析（真实设计表 + 模拟响应，Python 引擎）
+        doe_frame = pd.read_excel(design["xlsx_path"], sheet_name="DOE设计")
+        rng_doe = np.random.default_rng(99)
+        responses = []
+        for _, row in doe_frame.iterrows():
+            a, b, c = float(row["A"]), float(row["B"]), float(row["C"])
+            responses.append(
+                round(20 + 4 * a + 2 * b - 1.5 * c + 1.0 * a * b + rng_doe.normal(0, 0.3), 4)
+            )
+        doe_frame["响应"] = responses
+        doe_excel = tmp / "doe_analysis.xlsx"
+        doe_frame.to_excel(doe_excel, index=False)
+        result = core.run_analysis(
+            file=doe_excel,
+            sheet=0,
+            columns=["A", "B", "C", "响应"],
+            method="DOE 试验分析",
+            out_root=tmp / "reports",
+        )
+        metrics = result["metrics"]
+        check(metrics["因子数"] == 3, f"DOE 分析因子数=3（实际 {metrics['因子数']}）")
+        check(
+            {"A", "B"} <= set(metrics["显著项"]),
+            f"DOE 分析显著项包含 A/B（实际 {metrics['显著项']}）",
+        )
+        check(metrics["R²"] > 0.9, f"DOE 分析 R² > 0.9（实际 {metrics['R²']}）")
+        check(len(result["charts"]) == 3, f"DOE 分析生成 3 张图（实际 {len(result['charts'])}）")
+        check(
+            all(Path(path).exists() for path in result["charts"]),
+            "DOE 分析图表文件已生成",
+        )
+        doe_report = Path(result["report_md"]).read_text(encoding="utf-8")
+        check(
+            "方差分析" in doe_report and "效应与系数" in doe_report,
+            "DOE 分析报告包含 ANOVA 与效应表",
+        )
+
+        # 10) 异常输入
         try:
             core.run_analysis(
                 file=excel,
@@ -268,6 +305,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
     try:
         code = main()
     except Exception as exc:  # noqa: BLE001

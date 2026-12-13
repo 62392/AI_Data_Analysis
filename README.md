@@ -27,6 +27,7 @@ C:\AI_Data_Analysis\
 │  ├─ report.py            # result.json + report.md 渲染
 │  ├─ interpret.py         # AI 解读层：本地规则引擎 + 可选 LLM 增强
 │  ├─ doe.py               # DOE 试验设计生成（Minitab FFDESIGN，输出 Excel 运行表）
+│  ├─ doe_analysis.py      # DOE 数据分析（效应/ANOVA/曲率/失拟 + Pareto/主效应/交互图）
 │  └─ common.py            # 日志、时间戳、数值格式化
 ├─ tests\
 │  ├─ test_parsers.py      # 解析器金标准测试（不依赖 Minitab）
@@ -35,6 +36,7 @@ C:\AI_Data_Analysis\
 │  ├─ test_spc.py          # 8 条控制图判异规则测试
 │  ├─ test_msa.py          # Gage R&R runner 测试（fixture 假桥接）
 │  ├─ test_doe.py          # DOE 设计生成测试（fixture 假桥接）
+│  ├─ test_doe_analysis.py # DOE 数据分析测试（合成数据，不依赖 Minitab）
 │  ├─ test_interpret.py    # AI 解读层测试（不调用 LLM）
 │  ├─ check_pipeline.py    # 端到端真机检查（需 Minitab）
 │  ├─ capture_fixtures.py  # 从真实 Minitab 采集测试样本
@@ -103,6 +105,10 @@ cd C:\AI_Data_Analysis
 
 :: 生成 DOE 试验设计（2 水平全因子/部分因子；不读取 Excel）
 .venv\Scripts\python.exe run.py --doe-design --factors 3 --reps 2 --center-points 2 --randomize-base 123
+
+:: DOE 数据分析（因子列在前、响应列最后；自动识别编码因子）
+.venv\Scripts\python.exe run.py --file DOE设计.xlsx --sheet DOE设计 --column A --column B --column C --column 响应 --method "DOE 试验分析"
+.venv\Scripts\python.exe run.py --file DOE设计.xlsx --sheet DOE设计 --column A --column B --column C --column 响应 --method "DOE 试验分析" --json
 ```
 
 CLI 默认隐藏 Minitab 窗口（`--visible` 可显示）。Minitab 方法每次分析会启动并结束一个
@@ -140,6 +146,7 @@ reports\20261212_230500\
 | 控制图（Xbar-R） | Minitab（XRCHART） | 1 | Xbar/R 中心线与控制限、8 条判异规则 + 双面板控制图 |
 | 控制图（I-MR） | Minitab（IMRCHART） | 1 | I/MR 中心线与控制限、8 条判异规则 + 双面板控制图 |
 | 测量系统分析（Gage R&R） | Minitab（GAGERR） | 3（部件、操作员、测量值） | %GRR、重复性/再现性、NDC + 方差分量/操作员/部件均值三联图 |
+| DOE 试验分析 | Python（statsmodels OLS） | ≥3（2 个以上因子 + 响应） | 效应/系数、ANOVA、曲率与失拟检验、R² + Pareto/主效应/交互作用图 |
 
 多列方法会**按行对齐**：任一行缺值则整行剔除（与 Minitab 处理缺失值的方式一致）。
 带参数的方法在 CLI 用 `--param key=value`，GUI 在"参数"输入框中填 `key=value`。
@@ -147,7 +154,9 @@ reports\20261212_230500\
 
 ---
 
-## DOE 试验设计生成
+## DOE：设计生成与数据分析
+
+### 设计生成
 
 GUI 顶部「生成 DOE 设计」按钮，或 CLI：
 
@@ -167,8 +176,29 @@ GUI 顶部「生成 DOE 设计」按钮，或 CLI：
 - `minitab_output.txt`：Minitab 原始输出（设计摘要 / 别名结构，可追溯）
 
 说明：因子水平默认 -1/+1 编码，可在 Excel 中补实际参数值；`--no-randomize` 保留标准序；
-`--fraction` 选择部分因子的具体分数。DOE **数据分析**（FFACTORIAL / 效应与 ANOVA）
-下一阶段接入。
+`--fraction` 选择部分因子的具体分数。
+
+### 数据分析
+
+采集数据后，GUI 顶部「DOE 数据分析」按钮（或在方法下拉框选择「DOE 试验分析」）打开
+对话框：选响应列、勾选因子列（编码因子会自动预选），也可直接走 CLI：
+
+```bat
+:: 因子列在前、响应列最后；至少 2 个因子 + 1 个响应
+.venv\Scripts\python.exe run.py --file DOE设计.xlsx --sheet DOE设计 --column A --column B --column C --column 响应 --method "DOE 试验分析"
+```
+
+输入与模型约定：
+
+- 因子列在前、响应列最后；因子可以是 ±1/0 编码值，也可以是两水平原始值（如 20/40）。
+  三水平必须是等间距的中心点设计，分析前自动编码为 -1/0/+1，报告中保留原始水平。
+- 默认拟合主效应 + 二阶交互；设计分辨度不足（交互项不能同时估计）时自动退化为
+  仅主效应，并在报告中说明，避免把别名结构误当成可解释的交互作用。
+- 有中心点时把中心点指示变量作为曲率项纳入模型，曲率检验的误差项是纯误差；
+  有仿行时输出纯误差与失拟检验。
+- 无残差自由度（饱和设计）时，Pareto 图改用 Lenth PSE 误差界限，P 值显示为“—”。
+- 输出效应/系数表、ANOVA 表（Type II）、因子编码表、失拟表，并生成 Pareto、
+  主效应、交互作用三张图；结论和 AI 解读会指出显著项、曲率与失拟风险。
 
 ---
 
@@ -257,6 +287,10 @@ GUI 的方法下拉框、数据列启用逻辑、参数输入框和 CLI 的 `--m
 会自动适配新方法（`n_columns` 决定需要选几列，`params` 声明参数，
 `column_kinds=("numeric", "category")` 可声明分类分组列），无需改界面代码。
 
+需要**可变列数**的方法（如 DOE 分析）把 `n_columns=None`，并用 `min_columns` /
+`max_columns` 声明范围；CLI 继续重复传 `--column`，GUI 会禁用主界面的列下拉并
+改用专用对话框选列。
+
 新方法会自动获得一段通用解读（`src/interpret.py` 的 `_generic_rule`）；
 想要更专业的解读，在 `_RULES` 里加一个规则函数即可。
 
@@ -310,12 +344,17 @@ GUI 的方法下拉框、数据列启用逻辑、参数输入框和 CLI 的 `--m
    部件间、合计变异），最后一行 `SDISTINCT` 只有第一行有值（可区分类别数）。
    交互作用是否从 ANOVA 表中移除由 Minitab 自动判断，不影响方差分量结果。
 
+10. **DOE 分析用 Python OLS，而不是解析 Minitab 的 FFACTORIAL 报告。**
+    因子编码、别名结构、曲率项和 Lenth 界限都在 Python 侧显式计算，可单元测试、
+    秒级完成；ANOVA 使用 statsmodels 的公式接口（0.15 的 `anova_lm` 只接受公式模型）。
+    饱和设计（残差自由度为 0）下 bse/p 值必然是 NaN，属于预期行为，P 值统一显示为“—”。
+
 ---
 
 ## 测试
 
 ```bat
-:: 全部单元测试（100 项，秒级，不需要 Minitab；含 SPC 判异、MSA、DOE、AI 解读测试）
+:: 全部单元测试（119 项，秒级，不需要 Minitab；含 SPC 判异、MSA、DOE 设计/分析、AI 解读）
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 
 :: 端到端真机检查（会启动 Minitab，约 10–20 秒）
