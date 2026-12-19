@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QProgressBar,
     QSpinBox,
@@ -45,13 +46,14 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from config.settings import REPORTS_DIR  # noqa: E402
 from src import analysis_core as core  # noqa: E402
 from src import doe_analysis  # noqa: E402
 from src import explorer  # noqa: E402
 from src import planner  # noqa: E402
 from src import report as report_module  # noqa: E402
 from src.common import format_metric_value, setup_logging  # noqa: E402
-from src.export import export_report  # noqa: E402
+from src.export import _chart_label, export_report  # noqa: E402
 from src.interpret import format_interpretation_text  # noqa: E402
 
 
@@ -392,6 +394,7 @@ class QtWorkbench(QMainWindow):
         self.setMinimumSize(1120, 740)
         self.file_path: str | None = None
         self.sheet: str | None = None
+        self.output_root: Path = Path(REPORTS_DIR)
         self.df: pd.DataFrame | None = None
         self.scope_df: pd.DataFrame | None = None
         self.row_filters: list[dict] = []
@@ -441,18 +444,16 @@ class QtWorkbench(QMainWindow):
         page.addWidget(header)
 
         source = QGroupBox("数据源与分析范围")
-        source_grid = QGridLayout(source)
-        source_grid.setContentsMargins(16, 18, 16, 14)
-        source_grid.setHorizontalSpacing(10)
+        source_box = QVBoxLayout(source)
+        source_box.setContentsMargins(16, 16, 16, 12)
+        source_box.setSpacing(10)
+
+        row_file = QHBoxLayout()
+        row_file.setSpacing(10)
         self.file_label = QLabel("尚未选择数据文件（Excel / CSV）")
         self.file_label.setObjectName("muted")
         self.file_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.sheet_combo = QComboBox()
-        self.sheet_combo.setMinimumWidth(190)
-        self.sheet_combo.currentTextChanged.connect(self.load_sheet_async)
-        self.scope_button = QPushButton("筛选数据范围")
-        self.scope_button.setEnabled(False)
-        self.scope_button.clicked.connect(self.open_scope)
+        self.file_label.setMinimumWidth(160)
         browse = QPushButton("浏览文件")
         self.browse_button = browse
         browse.setObjectName("secondaryButton")
@@ -464,18 +465,41 @@ class QtWorkbench(QMainWindow):
         self.doe_analysis_button.clicked.connect(self.select_doe_analysis)
         self.history_button = QPushButton("历史报告")
         self.history_button.clicked.connect(self.open_history_dialog)
-        source_grid.addWidget(QLabel("文件"), 0, 0)
-        source_grid.addWidget(self.file_label, 0, 1, 1, 3)
-        source_grid.addWidget(browse, 0, 4)
-        source_grid.addWidget(self.design_button, 0, 5)
-        source_grid.addWidget(self.doe_analysis_button, 0, 6)
-        source_grid.addWidget(self.history_button, 0, 7)
-        source_grid.addWidget(QLabel("工作表"), 1, 0)
-        source_grid.addWidget(self.sheet_combo, 1, 1)
-        source_grid.addWidget(self.scope_button, 1, 2)
+        row_file.addWidget(QLabel("文件"))
+        row_file.addWidget(self.file_label, 1)
+        row_file.addWidget(browse)
+        row_file.addWidget(self.design_button)
+        row_file.addWidget(self.doe_analysis_button)
+        row_file.addWidget(self.history_button)
+        source_box.addLayout(row_file)
+
+        row_scope = QHBoxLayout()
+        row_scope.setSpacing(10)
+        self.sheet_combo = QComboBox()
+        self.sheet_combo.setMinimumWidth(160)
+        self.sheet_combo.setMaximumWidth(220)
+        self.sheet_combo.currentTextChanged.connect(self.load_sheet_async)
+        self.scope_button = QPushButton("筛选数据范围")
+        self.scope_button.setEnabled(False)
+        self.scope_button.clicked.connect(self.open_scope)
         self.scope_summary = QLabel("全表数据")
         self.scope_summary.setObjectName("muted")
-        source_grid.addWidget(self.scope_summary, 1, 3, 1, 2)
+        self.output_dir_label = QLabel(str(self.output_root))
+        self.output_dir_label.setObjectName("muted")
+        self.output_dir_label.setToolTip(str(self.output_root))
+        self.output_dir_label.setMinimumWidth(140)
+        self.output_dir_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.choose_output_button = QPushButton("选择输出目录")
+        self.choose_output_button.clicked.connect(self.choose_output_dir)
+        row_scope.addWidget(QLabel("工作表"))
+        row_scope.addWidget(self.sheet_combo)
+        row_scope.addWidget(self.scope_button)
+        row_scope.addWidget(self.scope_summary)
+        row_scope.addSpacing(14)
+        row_scope.addWidget(QLabel("输出目录"))
+        row_scope.addWidget(self.output_dir_label, 1)
+        row_scope.addWidget(self.choose_output_button)
+        source_box.addLayout(row_scope)
         page.addWidget(source)
 
         split = QSplitter(Qt.Orientation.Horizontal)
@@ -542,62 +566,94 @@ class QtWorkbench(QMainWindow):
         split.addWidget(sidebar)
 
         plan = QGroupBox("分析方案")
-        plan.setMinimumWidth(365)
-        plan.setMaximumWidth(480)
+        plan.setMinimumWidth(400)
+        plan.setMaximumWidth(540)
         plan_layout = QVBoxLayout(plan)
         plan_layout.setContentsMargins(14, 18, 14, 14)
         plan_layout.setSpacing(10)
 
         self.mode_tabs = QTabWidget()
 
-        # ---------- Tab 0: 智能探索（变量驱动 + 意图驱动 + 自由勾选） ----------
+        # ---------- Tab 0: 智能探索（顶部意图栏固定 + 中部纵向可滚 + 底部执行按钮固定） ----------
         explore_tab = QWidget()
-        explore_layout = QVBoxLayout(explore_tab)
-        explore_layout.setContentsMargins(6, 10, 6, 6)
-        explore_layout.setSpacing(8)
+        explore_outer = QVBoxLayout(explore_tab)
+        explore_outer.setContentsMargins(8, 10, 8, 8)
+        explore_outer.setSpacing(8)
 
         intent_row = QHBoxLayout()
+        intent_row.setSpacing(6)
         self.intent_edit = QLineEdit()
-        self.intent_edit.setPlaceholderText("说出目标，如：看温度和机台对厚度的影响，规格 9.8~10.2")
+        self.intent_edit.setMinimumHeight(34)
+        self.intent_edit.setMinimumWidth(80)
+        self.intent_edit.setPlaceholderText("输入目标，如：温度和机台对厚度的影响，规格 9.8~10.2")
         self.intent_edit.returnPressed.connect(self.apply_intent_plan)
         self.plan_button = QPushButton("智能规划")
         self.plan_button.setObjectName("secondaryButton")
+        self.plan_button.setMinimumHeight(34)
+        self.plan_button.setFixedWidth(84)
         self.plan_button.setEnabled(False)
         self.plan_button.clicked.connect(self.apply_intent_plan)
         intent_row.addWidget(self.intent_edit, 1)
         intent_row.addWidget(self.plan_button)
-        explore_layout.addLayout(intent_row)
+        explore_outer.addLayout(intent_row)
+
+        explore_scroll = QScrollArea()
+        explore_scroll.setWidgetResizable(True)
+        explore_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        explore_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        explore_inner = QWidget()
+        explore_inner.setObjectName("scrollCanvas")
+        explore_layout = QVBoxLayout(explore_inner)
+        explore_layout.setContentsMargins(0, 2, 6, 8)
+        explore_layout.setSpacing(10)
 
         var_form = QFormLayout()
-        var_form.setVerticalSpacing(8)
+        var_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        var_form.setVerticalSpacing(6)
         self.explore_target_combo = QComboBox()
+        self.explore_target_combo.setMinimumHeight(34)
+        self.explore_target_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.explore_target_combo.setMinimumContentsLength(10)
         self.explore_target_combo.currentIndexChanged.connect(self._on_explore_vars_changed)
         var_form.addRow("目标变量 Y", self.explore_target_combo)
 
         self.explore_factors_list = QListWidget()
         self.explore_factors_list.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
-        self.explore_factors_list.setMaximumHeight(96)
+        self.explore_factors_list.setMinimumHeight(112)
+        self.explore_factors_list.setMaximumHeight(136)
         self.explore_factors_list.itemSelectionChanged.connect(self._on_explore_vars_changed)
-        var_form.addRow("因子 / X（多选）", self.explore_factors_list)
+        var_form.addRow("候选因子 / X（可多选，支持数值与分类列）", self.explore_factors_list)
 
         self.explore_group_combo = QComboBox()
+        self.explore_group_combo.setMinimumHeight(34)
+        self.explore_group_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.explore_group_combo.setMinimumContentsLength(10)
         self.explore_group_combo.currentIndexChanged.connect(self._on_explore_vars_changed)
-        var_form.addRow("分组着色（可选）", self.explore_group_combo)
+        var_form.addRow("分组 / 着色列（可选）", self.explore_group_combo)
 
-        spec_row = QHBoxLayout()
-        spec_row.setSpacing(6)
+        spec_grid = QGridLayout()
+        spec_grid.setContentsMargins(0, 0, 0, 0)
+        spec_grid.setHorizontalSpacing(8)
+        spec_grid.setVerticalSpacing(6)
         self.spec_lsl = QLineEdit()
-        self.spec_lsl.setPlaceholderText("LSL")
+        self.spec_lsl.setPlaceholderText("规格下限 LSL")
         self.spec_usl = QLineEdit()
-        self.spec_usl.setPlaceholderText("USL")
+        self.spec_usl.setPlaceholderText("规格上限 USL")
         self.spec_target = QLineEdit()
-        self.spec_target.setPlaceholderText("目标")
+        self.spec_target.setPlaceholderText("目标值（可选）")
         self.spec_subgroup = QLineEdit()
-        self.spec_subgroup.setPlaceholderText("子组")
+        self.spec_subgroup.setPlaceholderText("子组大小（默认1）")
         for field in (self.spec_lsl, self.spec_usl, self.spec_target, self.spec_subgroup):
+            field.setMinimumHeight(32)
+            field.setMinimumWidth(60)
             field.textChanged.connect(self._on_explore_vars_changed)
-            spec_row.addWidget(field)
-        var_form.addRow("规格限（可选）", spec_row)
+        spec_grid.addWidget(self.spec_lsl, 0, 0)
+        spec_grid.addWidget(self.spec_usl, 0, 1)
+        spec_grid.addWidget(self.spec_target, 1, 0)
+        spec_grid.addWidget(self.spec_subgroup, 1, 1)
+        spec_wrap = QWidget()
+        spec_wrap.setLayout(spec_grid)
+        var_form.addRow("规格限与子组（可选）", spec_wrap)
         explore_layout.addLayout(var_form)
 
         self.plan_reason_label = QLabel("导入数据后，勾选变量或输入意图，系统将自动推荐分析方法与可选图表。")
@@ -605,48 +661,53 @@ class QtWorkbench(QMainWindow):
         self.plan_reason_label.setWordWrap(True)
         explore_layout.addWidget(self.plan_reason_label)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll_inner = QWidget()
-        scroll_layout = QVBoxLayout(scroll_inner)
-        scroll_layout.setContentsMargins(2, 2, 2, 2)
-        scroll_layout.setSpacing(6)
-
         lbl_a = QLabel("推荐统计分析（自由勾选，一次连跑）")
         lbl_a.setObjectName("sectionSubTitle")
-        scroll_layout.addWidget(lbl_a)
+        explore_layout.addWidget(lbl_a)
         self.plan_analyses_layout = QVBoxLayout()
-        self.plan_analyses_layout.setSpacing(4)
-        scroll_layout.addLayout(self.plan_analyses_layout)
+        self.plan_analyses_layout.setSpacing(6)
+        explore_layout.addLayout(self.plan_analyses_layout)
 
-        lbl_c = QLabel("自由探索图表（与检验解耦，按需勾选）")
+        lbl_c = QLabel("自由探索图表（一图一文件，按需勾选）")
         lbl_c.setObjectName("sectionSubTitle")
-        scroll_layout.addWidget(lbl_c)
+        explore_layout.addWidget(lbl_c)
         self.plan_charts_layout = QVBoxLayout()
-        self.plan_charts_layout.setSpacing(4)
-        scroll_layout.addLayout(self.plan_charts_layout)
-        scroll_layout.addStretch(1)
-        scroll.setWidget(scroll_inner)
-        explore_layout.addWidget(scroll, 1)
+        self.plan_charts_layout.setSpacing(6)
+        explore_layout.addLayout(self.plan_charts_layout)
+        explore_layout.addStretch(1)
+
+        explore_scroll.setWidget(explore_inner)
+        explore_outer.addWidget(explore_scroll, 1)
 
         self.run_plan_button = QPushButton("执行所选方案")
         self.run_plan_button.setObjectName("primaryButton")
         self.run_plan_button.setMinimumHeight(40)
         self.run_plan_button.setEnabled(False)
         self.run_plan_button.clicked.connect(self.start_smart_plan)
-        explore_layout.addWidget(self.run_plan_button)
+        explore_outer.addWidget(self.run_plan_button)
 
         self.mode_tabs.addTab(explore_tab, "智能探索")
 
-        # ---------- Tab 1: 经典单方法（精确控制单一方法与全部参数） ----------
+        # ---------- Tab 1: 经典单方法（纵向可滚，防多参数挤压） ----------
         classic_tab = QWidget()
-        classic_layout = QVBoxLayout(classic_tab)
-        classic_layout.setContentsMargins(6, 10, 6, 6)
-        classic_layout.setSpacing(8)
+        classic_outer = QVBoxLayout(classic_tab)
+        classic_outer.setContentsMargins(4, 8, 4, 6)
+        classic_outer.setSpacing(8)
+
+        classic_scroll = QScrollArea()
+        classic_scroll.setWidgetResizable(True)
+        classic_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        classic_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        classic_inner = QWidget()
+        classic_inner.setObjectName("scrollCanvas")
+        classic_layout = QVBoxLayout(classic_inner)
+        classic_layout.setContentsMargins(4, 4, 8, 8)
+        classic_layout.setSpacing(10)
+
         form = QFormLayout()
         form.setVerticalSpacing(10)
         self.method_combo = QComboBox()
+        self.method_combo.setMinimumHeight(34)
         self.method_combo.addItems(list(core.METHODS.keys()))
         self.method_combo.currentTextChanged.connect(self.method_changed)
         form.addRow("分析方法", self.method_combo)
@@ -659,7 +720,8 @@ class QtWorkbench(QMainWindow):
         self.params_form.setVerticalSpacing(8)
         form.addRow(self.params_container)
         self.alpha_edit = QLineEdit("0.05")
-        self.alpha_edit.setMaximumWidth(100)
+        self.alpha_edit.setMinimumHeight(32)
+        self.alpha_edit.setMaximumWidth(110)
         self.alpha_edit.textChanged.connect(self._configuration_changed)
         form.addRow("显著性水平 α", self.alpha_edit)
         classic_layout.addLayout(form)
@@ -670,17 +732,21 @@ class QtWorkbench(QMainWindow):
         self.show_minitab = QCheckBox("显示 Minitab 窗口（调试）")
         self.show_minitab.toggled.connect(self._configuration_changed)
         classic_layout.addWidget(self.show_minitab)
+        classic_layout.addStretch(1)
+
+        classic_scroll.setWidget(classic_inner)
+        classic_outer.addWidget(classic_scroll, 1)
+
         self.run_button = QPushButton("运行分析")
         self.run_button.setObjectName("primaryButton")
         self.run_button.setMinimumHeight(40)
         self.run_button.setEnabled(False)
         self.run_button.clicked.connect(self.start_analysis)
-        classic_layout.addWidget(self.run_button)
+        classic_outer.addWidget(self.run_button)
         self.validation_label = QLabel("请先导入数据文件，再配置分析方案。")
         self.validation_label.setObjectName("validationHint")
         self.validation_label.setWordWrap(True)
-        classic_layout.addWidget(self.validation_label)
-        classic_layout.addStretch(1)
+        classic_outer.addWidget(self.validation_label)
 
         self.mode_tabs.addTab(classic_tab, "经典单方法")
         plan_layout.addWidget(self.mode_tabs, 1)
@@ -735,7 +801,7 @@ class QtWorkbench(QMainWindow):
         right.addWidget(result_box)
         right.setSizes([430, 360])
         split.addWidget(right)
-        split.setSizes([215, 380, 860])
+        split.setSizes([195, 440, 860])
         page.addWidget(split, 1)
 
         self.setStyleSheet(STYLE)
@@ -744,6 +810,21 @@ class QtWorkbench(QMainWindow):
         self.method_changed(self.method_combo.currentText())
         self._configuration_changed()
         self._update_stepper(0)
+
+    def choose_output_dir(self):
+        directory = QFileDialog.getExistingDirectory(
+            self, "选择报告输出目录", str(self.output_root)
+        )
+        if not directory:
+            return
+        self.set_output_root(directory)
+
+    def set_output_root(self, directory: str | Path):
+        path = Path(directory).expanduser().resolve()
+        self.output_root = path
+        self.output_dir_label.setText(str(path))
+        self.output_dir_label.setToolTip(str(path))
+        self.status_label.setText(f"报告输出目录已设为：{path.name}")
 
     def choose_file(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -1064,18 +1145,22 @@ class QtWorkbench(QMainWindow):
         for item in plan.get("analyses") or []:
             tag = "Minitab" if item.get("engine") == "minitab" else "Python"
             box = QCheckBox(f"{item['label']}  [{tag}]")
+            box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            box.setMinimumHeight(24)
             box.setChecked(bool(item.get("recommended")))
-            if item.get("reason"):
-                box.setToolTip(item["reason"])
+            tip = f"{item['label']} [{tag}]" + (f"\n{item['reason']}" if item.get("reason") else "")
+            box.setToolTip(tip)
             box.toggled.connect(self._update_plan_run_state)
             self.plan_analyses_layout.addWidget(box)
             self.plan_analysis_checks.append((box, item))
 
         for item in plan.get("charts") or []:
             box = QCheckBox(item["label"])
+            box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            box.setMinimumHeight(24)
             box.setChecked(bool(item.get("recommended")))
-            if item.get("reason"):
-                box.setToolTip(item["reason"])
+            tip = item["label"] + (f"\n{item['reason']}" if item.get("reason") else "")
+            box.setToolTip(tip)
             box.toggled.connect(self._update_plan_run_state)
             self.plan_charts_layout.addWidget(box)
             self.plan_chart_checks.append((box, item))
@@ -1120,6 +1205,7 @@ class QtWorkbench(QMainWindow):
             sheet=self.sheet or "",
             alpha=alpha,
             row_filters=list(self.row_filters),
+            out_root=self.output_root,
             visible=self.show_minitab.isChecked(),
             intent_text=self.intent_edit.text().strip(),
         )
@@ -1161,7 +1247,12 @@ class QtWorkbench(QMainWindow):
         if spec.n_columns is None:
             self.factor_list = QListWidget()
             self.factor_list.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
+            self.factor_list.setMinimumHeight(110)
+            self.factor_list.setMaximumHeight(150)
             self.response_combo = QComboBox()
+            self.response_combo.setMinimumHeight(34)
+            self.response_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.response_combo.setMinimumContentsLength(14)
             self.selector_form.addRow("因子列（多选）", self.factor_list)
             self.selector_form.addRow("响应变量", self.response_combo)
             self.populate_selectors()
@@ -1170,6 +1261,9 @@ class QtWorkbench(QMainWindow):
         else:
             for index in range(spec.n_columns):
                 combo = QComboBox()
+                combo.setMinimumHeight(34)
+                combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+                combo.setMinimumContentsLength(14)
                 self.column_selectors.append(combo)
                 role = spec.column_roles[index] if index < len(spec.column_roles) else f"分析列 {index + 1}"
                 self.selector_form.addRow(role, combo)
@@ -1182,6 +1276,7 @@ class QtWorkbench(QMainWindow):
         self.param_inputs = {}
         for key, default, param_label in spec.params:
             field = QLineEdit()
+            field.setMinimumHeight(32)
             if default is None:
                 field.setPlaceholderText("必填，输入数字")
             elif isinstance(default, float) and math.isnan(default):
@@ -1410,6 +1505,7 @@ class QtWorkbench(QMainWindow):
             "columns": columns,
             "method": spec.label,
             "alpha": alpha,
+            "out_root": str(self.output_root),
             "visible": self.show_minitab.isChecked(),
             "params": params,
             "row_filters": list(self.row_filters),
@@ -1487,9 +1583,10 @@ class QtWorkbench(QMainWindow):
             img_size = QImageReader(str(path)).size()
             width = min(img_size.width(), max_img_width) if img_size.isValid() and img_size.width() > 0 else max_img_width
             url = html.escape(path.resolve().as_uri())
-            caption = html.escape(path.stem)
+            caption = html.escape(_chart_label(path))
             charts_html.append(
-                f'<div class="chart-wrap"><img src="{url}" width="{width}" alt="{caption}"></div>'
+                f'<div class="chart-wrap"><p><b>{caption}</b></p>'
+                f'<img src="{url}" width="{width}" alt="{caption}"></div>'
             )
 
         return (
@@ -1557,6 +1654,7 @@ class QtWorkbench(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "参数有误", str(exc))
             return
+        kwargs["out_root"] = str(self.output_root)
         self._set_busy("正在生成 DOE 设计…")
         worker = DesignWorker(kwargs)
         worker.signals.finished.connect(self.design_finished)
@@ -1601,9 +1699,10 @@ class QtWorkbench(QMainWindow):
         self._update_stepper(4)
 
     def open_history_dialog(self, reports_root=None):
-        runs = report_module.list_recent_runs(root=reports_root, limit=30)
+        target_root = reports_root if reports_root is not None else self.output_root
+        runs = report_module.list_recent_runs(root=target_root, limit=30)
         if not runs:
-            QMessageBox.information(self, "暂无历史报告", "reports 目录中还没有已保存的分析或 DOE 记录。")
+            QMessageBox.information(self, "暂无历史报告", f"目录 {target_root} 中还没有已保存的分析或 DOE 记录。")
             return
         dialog = HistoryDialog(runs, self)
         if dialog.exec() == QDialog.DialogCode.Accepted and dialog.selected_run_dir:
@@ -1662,6 +1761,7 @@ class QtWorkbench(QMainWindow):
         self.design_button.setEnabled(False)
         self.export_button.setEnabled(False)
         self.browse_button.setEnabled(False)
+        self.choose_output_button.setEnabled(False)
         self.sheet_combo.setEnabled(False)
         self.scope_button.setEnabled(False)
         self.doe_analysis_button.setEnabled(False)
@@ -1682,6 +1782,7 @@ class QtWorkbench(QMainWindow):
         self.design_button.setEnabled(True)
         self.export_button.setEnabled(self.last_result is not None)
         self.browse_button.setEnabled(True)
+        self.choose_output_button.setEnabled(True)
         self.sheet_combo.setEnabled(self.sheet_combo.count() > 0)
         self.scope_button.setEnabled(self.df is not None)
         self.doe_analysis_button.setEnabled(self.df is not None)
@@ -1804,7 +1905,8 @@ QLabel#sectionSubTitle { color: #19344F; font-size: 9.5pt; font-weight: 700; mar
 QTabWidget::pane { border: 1px solid #D8E1EC; border-radius: 8px; background: #FFFFFF; top: -1px; }
 QTabBar::tab { background: #E8EEF5; color: #31465B; padding: 7px 14px; border-top-left-radius: 7px; border-top-right-radius: 7px; margin-right: 4px; font-weight: 600; }
 QTabBar::tab:selected { background: #0F766E; color: #FFFFFF; }
-QScrollArea { background: transparent; }
+QScrollArea { background: #FFFFFF; }
+QWidget#scrollCanvas { background: #FFFFFF; }
 QLabel#sideInfo { color: #31576D; background: #EAF4F3; border: 1px solid #D7EAE7; border-radius: 7px; padding: 9px; }
 QLabel#stepStatus { color: #53697D; background: #F6F9FC; border: 1px solid #E4EBF2; border-radius: 7px; padding: 9px; }
 QLabel#validationHint { color: #8A5A14; background: #FFF8E8; border: 1px solid #F2DFB1; border-radius: 6px; padding: 7px 9px; }
@@ -1815,7 +1917,8 @@ QLabel#headerStatus { color: #D8E6F2; background: #203852; border: 1px solid #35
 QLabel#muted { color: #64748B; }
 QGroupBox { background: #FFFFFF; border: 1px solid #D8E1EC; border-radius: 10px; margin-top: 12px; padding-top: 12px; font-weight: 700; color: #19344F; }
 QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 6px; }
-QLineEdit, QComboBox, QListWidget { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px; padding: 7px 9px; selection-background-color: #CDEFE8; }
+QLineEdit, QComboBox { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px; padding: 4px 8px; min-height: 24px; selection-background-color: #CDEFE8; }
+QListWidget { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px; padding: 4px; selection-background-color: #CDEFE8; }
 QLineEdit:focus, QComboBox:focus, QListWidget:focus { border: 2px solid #2B9B91; }
 QComboBox::drop-down { border: 0; width: 24px; }
 QPushButton { background: #E8EEF5; color: #20364D; border: 1px solid #D4DEE9; border-radius: 7px; padding: 8px 12px; min-height: 18px; }

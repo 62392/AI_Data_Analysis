@@ -93,7 +93,8 @@ class TestCapabilityRunner(unittest.TestCase):
                 {"测量值": np.array(CAP_VALUES, dtype=float)},
                 make_ctx(tmp, params={"lsl": 44, "usl": 56}, make_charts=True),
             )
-            self.assertTrue(Path(result["charts"][0]).exists())
+            self.assertEqual(len(result["charts"]), 2)
+            self.assertTrue(all(Path(p).exists() for p in result["charts"]))
 
     def test_missing_spec_limits_rejected(self):
         bridge = FakeBridge()
@@ -125,7 +126,8 @@ class TestXbarRRunner(unittest.TestCase):
                 {"测量值": np.array(SPC_VALUES, dtype=float)},
                 make_ctx(tmp, params={"subgroup": 5}, make_charts=True),
             )
-            self.assertTrue(Path(result["charts"][0]).exists())
+            self.assertEqual(len(result["charts"]), 2)
+            self.assertTrue(all(Path(p).exists() for p in result["charts"]))
         self.assertEqual(result["metrics"]["子组数"], len(bridge.xbar_data["points"]))
         self.assertEqual(result["metrics"]["子组大小"], 5)
         self.assertIn("Xbar 中心线", result["metrics"])
@@ -212,7 +214,8 @@ class TestImrRunner(unittest.TestCase):
                 {"测量值": np.array(SPC_VALUES, dtype=float)},
                 make_ctx(tmp, make_charts=True),
             )
-            self.assertTrue(Path(result["charts"][0]).exists())
+            self.assertEqual(len(result["charts"]), 2)
+            self.assertTrue(all(Path(p).exists() for p in result["charts"]))
         self.assertEqual(result["metrics"]["子组数"], len(bridge.imr_data["points"]))
         self.assertEqual(result["metrics"]["子组大小"], 1)
         self.assertIn("I 中心线", result["metrics"])

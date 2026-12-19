@@ -819,36 +819,36 @@ def recommend_plan(
                 reason="检验样本均值是否显著偏离给定目标值",
             )
 
-        # 单指标独立图表（可自由勾选，不强制绑定 Minitab）
-        if has_spec and target_info["non_null"] >= 6:
-            add_chart(
-                "sixpack",
-                "过程能力六合一诊断图（Sixpack）",
-                recommended=True,
-                reason="仿 Minitab Capability Sixpack：单值/MR/近期波动/能力直方/正态图/能力汇总一屏呈现",
-                config={"target": target_col, "specs": merged_specs},
-            )
+        # 单指标独立图表（默认一图一文件，便于单独查看与粘贴进报告/PPT）
         add_chart(
             "histogram_fit",
             "分布直方图 + 正态拟合 & KDE",
-            recommended=single_mode and not has_spec,
-            reason="快速查看分布形态、偏态与规格线位置",
+            recommended=single_mode or has_spec,
+            reason="独立分布图，含正态曲线、KDE 与规格线位置",
             config={"target": target_col, "specs": merged_specs},
         )
         add_chart(
             "run_chart",
             "时间 / 顺序运行图（含 ±2σ/±3σ 线）",
-            recommended=single_mode and not has_spec,
-            reason="检查随时间顺序的漂移、周期或突跳",
+            recommended=single_mode or has_spec,
+            reason="独立顺序运行图，检查随时间的漂移、周期或突跳",
             config={"target": target_col},
         )
         add_chart(
             "qq_plot",
             "正态概率 Q-Q 图",
-            recommended=bool(goals.get("normality")),
-            reason="直观诊断尾部偏离与离群点",
+            recommended=bool(goals.get("normality") or has_spec),
+            reason="独立 Q-Q 图，直观诊断尾部偏离与离群点",
             config={"target": target_col},
         )
+        if has_spec and target_info["non_null"] >= 6:
+            add_chart(
+                "sixpack",
+                "过程能力六合一汇总图（拼接版，可选）",
+                recommended=False,
+                reason="仿 Minitab Capability Sixpack，将 6 个视角拼为一张总览图",
+                config={"target": target_col, "specs": merged_specs},
+            )
 
     return {
         "target_col": target_col,

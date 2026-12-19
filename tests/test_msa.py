@@ -73,7 +73,8 @@ class TestGageRRRunner(unittest.TestCase):
             result = run_gage_rr(
                 bridge, COLUMNS, make_ctx(tmp, params={"studyvar": 6}, make_charts=True)
             )
-            self.assertTrue(Path(result["charts"][0]).exists())
+            self.assertEqual(len(result["charts"]), 3)
+            self.assertTrue(all(Path(p).exists() for p in result["charts"]))
 
     def test_unbalanced_data_rejected(self):
         columns = {

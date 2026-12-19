@@ -156,7 +156,7 @@ def main() -> int:
         check("拒绝正态性假设" in result["conclusion"], "非正态数据结论正确")
 
         report_text = Path(result["report_md"]).read_text(encoding="utf-8")
-        check("正态性检验" in report_text and "charts/normality.png" in report_text, "报告含图表引用")
+        check("正态性检验" in report_text and "charts/normality_histogram.png" in report_text, "报告含图表引用")
 
         # 4) 过程能力分析（CAPA + 存储到列）
         result = core.run_analysis(

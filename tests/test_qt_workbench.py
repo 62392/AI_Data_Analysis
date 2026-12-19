@@ -296,8 +296,27 @@ class TestQtWorkbench(unittest.TestCase):
             self.assertEqual(window.spec_usl.text(), "14.5")
             analyses, charts = window._selected_plan_items()
             self.assertTrue(any(a["id"] == "screen_factors" for a in analyses))
-            self.assertTrue(any(c["id"] == "sixpack" for c in charts))
+            # 默认一图一文件，勾选独立分布图与运行图，而非强制拼接六合一
+            chart_ids = {c["id"] for c in charts}
+            self.assertIn("histogram_fit", chart_ids)
+            self.assertIn("run_chart", chart_ids)
+            self.assertNotIn("sixpack", chart_ids)
             self.assertTrue(window.run_plan_button.isEnabled())
+
+            # 自定义报告输出目录
+            custom_out = Path(tmp) / "my_reports"
+            window.set_output_root(custom_out)
+            self.assertEqual(window.output_root, custom_out.resolve())
+            self.assertIn("my_reports", window.output_dir_label.text())
+
+            # 验证在 1080p 缩放窗口尺寸下控件不会被垂直压缩遮挡
+            window.resize(1366, 768)
+            window.show()
+            self.app.processEvents()
+            self.assertGreaterEqual(window.explore_target_combo.height(), 30)
+            self.assertGreaterEqual(window.explore_group_combo.height(), 30)
+            self.assertGreaterEqual(window.spec_lsl.height(), 28)
+            self.assertGreaterEqual(window.explore_factors_list.height(), 100)
         window.close()
 
 

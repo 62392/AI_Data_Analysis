@@ -108,12 +108,13 @@ def run_describe(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> dict:
 
     chart_paths = []
     if ctx.get("make_charts", True):
-        chart_path = charts.describe_figure(
-            values,
-            {"column": name},
-            Path(ctx["chart_dir"]) / "describe.png",
+        chart_paths.extend(
+            charts.describe_figures(
+                values,
+                {"column": name},
+                Path(ctx["chart_dir"]),
+            )
         )
-        chart_paths.append(chart_path)
 
     conclusion = (
         f"{name} 共 {n} 个有效数值：均值 {fmt_num(metrics['Mean'])}，"
@@ -150,12 +151,13 @@ def run_normality(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> dict:
 
     chart_paths = []
     if ctx.get("make_charts", True):
-        chart_path = charts.normality_figure(
-            values,
-            {"column": name, "p_text": p_info["p_text"]},
-            Path(ctx["chart_dir"]) / "normality.png",
+        chart_paths.extend(
+            charts.normality_figures(
+                values,
+                {"column": name, "p_text": p_info["p_text"]},
+                Path(ctx["chart_dir"]),
+            )
         )
-        chart_paths.append(chart_path)
 
     return {
         "metrics": metrics,
@@ -310,8 +312,8 @@ def run_linear_regression(bridge, columns: Mapping[str, np.ndarray], ctx: dict) 
     if ctx.get("make_charts", True):
         prediction = model.get_prediction(exog)
         ci = np.asarray(prediction.conf_int(alpha=alpha))
-        chart_paths.append(
-            charts.regression_figure(
+        chart_paths.extend(
+            charts.regression_figures(
                 x,
                 y,
                 np.asarray(model.fittedvalues, dtype=float),
@@ -319,7 +321,7 @@ def run_linear_regression(bridge, columns: Mapping[str, np.ndarray], ctx: dict) 
                 ci[:, 1],
                 np.asarray(model.resid, dtype=float),
                 {"x_name": x_name, "y_name": y_name, "n": n, "r2": r2, "alpha": alpha},
-                Path(ctx["chart_dir"]) / "regression.png",
+                Path(ctx["chart_dir"]),
             )
         )
 
@@ -534,8 +536,8 @@ def run_paired_t(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> dict:
 
     chart_paths = []
     if ctx.get("make_charts", True):
-        chart_paths.append(
-            charts.paired_t_figure(
+        chart_paths.extend(
+            charts.paired_t_figures(
                 before,
                 after,
                 {
@@ -550,7 +552,7 @@ def run_paired_t(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> dict:
                     "ci_low": ci_low,
                     "ci_high": ci_high,
                 },
-                Path(ctx["chart_dir"]) / "paired_t.png",
+                Path(ctx["chart_dir"]),
             )
         )
 
@@ -940,8 +942,8 @@ def run_capability(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> dict
 
     chart_paths = []
     if ctx.get("make_charts", True):
-        chart_paths.append(
-            charts.capability_figure(
+        chart_paths.extend(
+            charts.capability_figures(
                 values,
                 {
                     "column": name,
@@ -957,7 +959,7 @@ def run_capability(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> dict
                     "ppk": ppk,
                     "cpm": cpm,
                 },
-                Path(ctx["chart_dir"]) / "capability.png",
+                Path(ctx["chart_dir"]),
             )
         )
 
@@ -1030,11 +1032,11 @@ def _control_chart_result(data: dict, name: str, ctx: dict, filename: str) -> di
     if ctx.get("make_charts", True):
         chart_data = dict(data)
         chart_data["violations"] = {"top": rules_top, "bottom": rules_bottom}
-        chart_paths.append(
-            charts.control_chart_figure(
+        chart_paths.extend(
+            charts.control_chart_figures(
                 chart_data,
                 {"column": name, "chart": chart_type},
-                Path(ctx["chart_dir"]) / filename,
+                Path(ctx["chart_dir"]),
             )
         )
     raw = "\n".join(
@@ -1220,8 +1222,8 @@ def run_gage_rr(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> dict:
             "reproducibility": reproducibility.get("pct_contribution") or 0.0,
             "part_to_part": part_to_part.get("pct_contribution") or 0.0,
         }
-        chart_paths.append(
-            charts.gage_rr_figure(
+        chart_paths.extend(
+            charts.gage_rr_figures(
                 measurements_by_operator,
                 means_by_part,
                 components,
@@ -1230,7 +1232,7 @@ def run_gage_rr(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> dict:
                     "pct_grr": pct_grr or 0.0,
                     "ndc": ndc_text,
                 },
-                Path(ctx["chart_dir"]) / "gage_rr.png",
+                Path(ctx["chart_dir"]),
             )
         )
 

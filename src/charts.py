@@ -63,63 +63,61 @@ def _subsample_indices(n: int, max_points: int = 3000) -> np.ndarray:
     return np.linspace(0, n - 1, max_points, dtype=int)
 
 
-def describe_figure(values, meta: dict, out_path) -> str:
-    """描述性统计三联图：直方图 + 箱线图 + 运行图（个体值时间序）。"""
+def describe_figures(values, meta: dict, chart_dir) -> list[str]:
+    """描述性统计：拆分为 3 张独立图表（直方图、箱线图、运行图）。"""
     x = _values_array(values)
     n = int(x.size)
     mean = float(np.mean(x))
     sd = float(np.std(x, ddof=1)) if n >= 2 else 0.0
     column = meta.get("column", "C1")
-    subtitle = meta.get("subtitle", "")
+    out_dir = Path(chart_dir)
+    paths: list[str] = []
 
-    fig, axes = plt.subplots(1, 3, figsize=(13, 4.0))
-    title = f"描述性统计 · {column}（n={n}，均值={mean:.6g}，标准差={sd:.6g}）"
-    if subtitle:
-        title += f"\n{subtitle}"
-    fig.suptitle(title, fontsize=12)
-
-    ax = axes[0]
+    # 1) 直方图
+    fig, ax = plt.subplots(figsize=(7.2, 4.6))
     ax.hist(x, bins="auto", color=COLOR_FILL, edgecolor="white", alpha=0.9)
-    ax.axvline(mean, color=COLOR_ACCENT, linestyle="--", linewidth=1.2, label="均值")
-    ax.set_title("直方图", fontsize=11)
-    ax.set_xlabel("数值")
+    ax.axvline(mean, color=COLOR_ACCENT, linestyle="--", linewidth=1.3, label=f"均值 = {mean:.6g}")
+    ax.set_title(f"直方图 · {column}（n={n}，均值={mean:.6g}，标准差={sd:.6g}）", fontsize=12)
+    ax.set_xlabel(column)
     ax.set_ylabel("频数")
     ax.legend(fontsize=8)
+    paths.append(_save(fig, out_dir / "describe_histogram.png"))
 
-    ax = axes[1]
+    # 2) 箱线图
+    fig, ax = plt.subplots(figsize=(5.6, 4.6))
     ax.boxplot(
         x,
         orientation="vertical",
-        widths=0.45,
+        widths=0.42,
         patch_artist=True,
         boxprops=dict(facecolor=COLOR_FILL),
-        medianprops=dict(color=COLOR_ACCENT, linewidth=1.4),
+        medianprops=dict(color=COLOR_ACCENT, linewidth=1.5),
     )
-    ax.set_title("箱线图", fontsize=11)
-    ax.set_ylabel("数值")
+    ax.set_title(f"箱线图 · {column}（n={n}）", fontsize=12)
+    ax.set_ylabel(column)
     ax.set_xticks([])
+    paths.append(_save(fig, out_dir / "describe_boxplot.png"))
 
-    ax = axes[2]
+    # 3) 运行图
+    fig, ax = plt.subplots(figsize=(8.4, 4.4))
     order = np.arange(1, n + 1)
     idx = _subsample_indices(n, max_points=5000)
     ax.plot(order[idx], x[idx], marker="o" if idx.size <= 300 else None, markersize=4, color=COLOR_MAIN, linewidth=1.2)
-    ax.axhline(mean, color=COLOR_ACCENT, linestyle="--", linewidth=1.1, label="均值")
+    ax.axhline(mean, color=COLOR_ACCENT, linestyle="--", linewidth=1.2, label=f"均值 = {mean:.6g}")
     if n >= 2:
-        ax.axhline(mean + 2 * sd, color="#7f8c8d", linestyle=":", linewidth=1)
-        ax.axhline(mean - 2 * sd, color="#7f8c8d", linestyle=":", linewidth=1)
-    ax.set_title("运行图（原始顺序）", fontsize=11)
+        ax.axhline(mean + 2 * sd, color="#7f8c8d", linestyle=":", linewidth=1.0, label="±2σ")
+        ax.axhline(mean - 2 * sd, color="#7f8c8d", linestyle=":", linewidth=1.0)
+    ax.set_title(f"运行图（原始顺序）· {column}（n={n}）", fontsize=12)
     ax.set_xlabel("观测序号")
-    ax.set_ylabel("数值")
+    ax.set_ylabel(column)
     ax.legend(fontsize=8)
+    paths.append(_save(fig, out_dir / "describe_run_chart.png"))
 
-    return _save(fig, out_path)
+    return paths
 
 
-def normality_figure(values, meta: dict, out_path) -> str:
-    """正态性三联图：直方图+正态拟合、Q-Q 图、箱线图。
-
-    ``meta["p_text"]`` 用于标题展示（如 ``0.968`` 或 ``<0.005``）。
-    """
+def normality_figures(values, meta: dict, chart_dir) -> list[str]:
+    """正态性检验：拆分为 3 张独立图表（直方图+正态拟合、Q-Q 图、箱线图）。"""
     x = _values_array(values)
     n = int(x.size)
     mean = float(np.mean(x))
@@ -127,53 +125,68 @@ def normality_figure(values, meta: dict, out_path) -> str:
     column = meta.get("column", "C1")
     p_text = meta.get("p_text", "")
     p_label = f"，AD P {p_text}" if p_text else ""
+    out_dir = Path(chart_dir)
+    paths: list[str] = []
 
-    fig, axes = plt.subplots(1, 3, figsize=(13, 4.0))
-    fig.suptitle(f"正态性检验 · {column}（n={n}{p_label}）", fontsize=12)
-
-    ax = axes[0]
+    # 1) 直方图 + 正态拟合
+    fig, ax = plt.subplots(figsize=(7.4, 4.6))
     ax.hist(x, bins="auto", density=True, color=COLOR_FILL, edgecolor="white", alpha=0.9)
     if sd > 0:
         grid = np.linspace(x.min() - 3.5 * sd, x.max() + 3.5 * sd, 200)
-        ax.plot(grid, stats.norm.pdf(grid, mean, sd), color=COLOR_ACCENT, linewidth=1.5,
-                label="正态拟合")
+        ax.plot(grid, stats.norm.pdf(grid, mean, sd), color=COLOR_ACCENT, linewidth=1.6, label="正态拟合")
         if n >= 3:
             try:
-                ax.plot(grid, stats.gaussian_kde(x)(grid), "k--", linewidth=1.2, label="KDE")
-            except Exception:  # noqa: BLE001 - 常数数据等
+                ax.plot(grid, stats.gaussian_kde(x)(grid), "k--", linewidth=1.2, label="KDE 密度")
+            except Exception:  # noqa: BLE001
                 pass
-    ax.axvline(mean, color="#555555", linestyle=":", linewidth=1)
-    ax.set_title("直方图 + 正态拟合", fontsize=11)
-    ax.set_xlabel("数值")
+    ax.axvline(mean, color="#555555", linestyle=":", linewidth=1.1, label=f"均值 = {mean:.6g}")
+    ax.set_title(f"正态性直方图与拟合 · {column}（n={n}{p_label}）", fontsize=12)
+    ax.set_xlabel(column)
     ax.set_ylabel("密度")
     ax.legend(fontsize=8)
+    paths.append(_save(fig, out_dir / "normality_histogram.png"))
 
-    ax = axes[1]
+    # 2) 正态 Q-Q 图
+    fig, ax = plt.subplots(figsize=(6.4, 4.8))
     try:
         (osm, osr), (slope, intercept, _r) = stats.probplot(x, dist="norm")
-        ax.scatter(osm, osr, s=26, color=COLOR_MAIN, zorder=3)
-        ax.plot(osm, slope * osm + intercept, color=COLOR_ACCENT, linewidth=1.2)
+        idx = _subsample_indices(len(osm), max_points=4000)
+        ax.scatter(osm[idx], osr[idx], s=26, color=COLOR_MAIN, zorder=3)
+        ax.plot(osm, slope * osm + intercept, color=COLOR_ACCENT, linewidth=1.3)
     except Exception as exc:  # noqa: BLE001
         log.warning("Q-Q 图绘制失败：%s", exc)
         ax.text(0.5, 0.5, "Q-Q 图不可用", ha="center", va="center", transform=ax.transAxes)
-    ax.set_title("正态 Q-Q 图", fontsize=11)
+    ax.set_title(f"正态 Q-Q 图 · {column}（n={n}{p_label}）", fontsize=12)
     ax.set_xlabel("理论分位数")
     ax.set_ylabel("样本分位数")
+    paths.append(_save(fig, out_dir / "normality_qq.png"))
 
-    ax = axes[2]
+    # 3) 箱线图
+    fig, ax = plt.subplots(figsize=(5.6, 4.6))
     ax.boxplot(
         x,
         orientation="vertical",
-        widths=0.45,
+        widths=0.42,
         patch_artist=True,
         boxprops=dict(facecolor=COLOR_FILL),
-        medianprops=dict(color=COLOR_ACCENT, linewidth=1.4),
+        medianprops=dict(color=COLOR_ACCENT, linewidth=1.5),
     )
-    ax.set_title("箱线图", fontsize=11)
-    ax.set_ylabel("数值")
+    ax.set_title(f"箱线图 · {column}（n={n}）", fontsize=12)
+    ax.set_ylabel(column)
     ax.set_xticks([])
+    paths.append(_save(fig, out_dir / "normality_boxplot.png"))
 
-    return _save(fig, out_path)
+    return paths
+
+
+def describe_figure(values, meta: dict, out_path) -> str:
+    """兼容旧单图接口：返回直方图路径。"""
+    return describe_figures(values, meta, Path(out_path).parent)[0]
+
+
+def normality_figure(values, meta: dict, out_path) -> str:
+    """兼容旧单图接口：返回正态直方图路径。"""
+    return normality_figures(values, meta, Path(out_path).parent)[0]
 
 
 def _fmt_p(p) -> str:
@@ -234,8 +247,8 @@ def correlation_figure(x, y, meta: dict, out_path) -> str:
     return _save(fig, out_path)
 
 
-def regression_figure(x, y, fitted, ci_lower, ci_upper, residual, meta: dict, out_path) -> str:
-    """线性回归三联图：拟合线+95%置信带、残差 vs 拟合值、残差 Q-Q 图。"""
+def regression_figures(x, y, fitted, ci_lower, ci_upper, residual, meta: dict, chart_dir) -> list[str]:
+    """线性回归：拆分为 3 张独立图表（拟合线+置信带、残差图、残差 Q-Q 图）。"""
     x = _values_array(x)
     y = _values_array(y)
     fitted = _values_array(fitted)
@@ -243,18 +256,17 @@ def regression_figure(x, y, fitted, ci_lower, ci_upper, residual, meta: dict, ou
     ci_lower = _values_array(ci_lower)
     ci_upper = _values_array(ci_upper)
     order = np.argsort(x)
+    idx = _subsample_indices(x.size, max_points=5000)
 
     x_name = meta.get("x_name", "X")
     y_name = meta.get("y_name", "Y")
+    n_val = meta.get("n", x.size)
+    r2_val = meta.get("r2", 0.0)
+    out_dir = Path(chart_dir)
+    paths: list[str] = []
 
-    fig, axes = plt.subplots(1, 3, figsize=(13, 4.0))
-    fig.suptitle(
-        f"线性回归 · {y_name} ~ {x_name}（n={meta.get('n', x.size)}，R²={meta.get('r2', 0):.4f}）",
-        fontsize=12,
-    )
-
-    ax = axes[0]
-    idx = _subsample_indices(x.size, max_points=5000)
+    # 1) 散点 + 拟合线 + 置信带
+    fig, ax = plt.subplots(figsize=(7.6, 4.8))
     ax.scatter(x[idx], y[idx], s=30, color=COLOR_MAIN, alpha=0.85, edgecolor="white", linewidth=0.5)
     ax.plot(x[order], fitted[order], color=COLOR_ACCENT, linewidth=1.6, label="拟合线")
     ax.fill_between(
@@ -265,31 +277,42 @@ def regression_figure(x, y, fitted, ci_lower, ci_upper, residual, meta: dict, ou
         alpha=0.15,
         label=f"{_ci_pct(meta)} 置信带",
     )
-    ax.set_title("散点 + 拟合线", fontsize=11)
+    ax.set_title(f"线性回归拟合 · {y_name} ~ {x_name}（n={n_val}，R²={r2_val:.4f}）", fontsize=12)
     ax.set_xlabel(x_name)
     ax.set_ylabel(y_name)
     ax.legend(fontsize=8)
+    paths.append(_save(fig, out_dir / "regression_fit.png"))
 
-    ax = axes[1]
+    # 2) 残差 vs 拟合值
+    fig, ax = plt.subplots(figsize=(7.2, 4.6))
     ax.scatter(fitted[idx], residual[idx], s=26, color=COLOR_MAIN, alpha=0.85)
-    ax.axhline(0, color=COLOR_ACCENT, linestyle="--", linewidth=1.1)
-    ax.set_title("残差 vs 拟合值", fontsize=11)
+    ax.axhline(0, color=COLOR_ACCENT, linestyle="--", linewidth=1.2)
+    ax.set_title(f"残差 vs 拟合值 · {y_name} ~ {x_name}", fontsize=12)
     ax.set_xlabel("拟合值")
     ax.set_ylabel("残差")
+    paths.append(_save(fig, out_dir / "regression_residual.png"))
 
-    ax = axes[2]
+    # 3) 残差正态 Q-Q 图
+    fig, ax = plt.subplots(figsize=(6.4, 4.8))
     try:
         (osm, osr), (slope, intercept, _r) = stats.probplot(residual, dist="norm")
-        ax.scatter(osm, osr, s=24, color=COLOR_MAIN, zorder=3)
-        ax.plot(osm, slope * osm + intercept, color=COLOR_ACCENT, linewidth=1.2)
+        q_idx = _subsample_indices(len(osm), max_points=4000)
+        ax.scatter(osm[q_idx], osr[q_idx], s=24, color=COLOR_MAIN, zorder=3)
+        ax.plot(osm, slope * osm + intercept, color=COLOR_ACCENT, linewidth=1.3)
     except Exception as exc:  # noqa: BLE001
         log.warning("残差 Q-Q 图绘制失败：%s", exc)
         ax.text(0.5, 0.5, "Q-Q 图不可用", ha="center", va="center", transform=ax.transAxes)
-    ax.set_title("残差正态 Q-Q 图", fontsize=11)
+    ax.set_title(f"残差正态 Q-Q 图 · {y_name} ~ {x_name}", fontsize=12)
     ax.set_xlabel("理论分位数")
     ax.set_ylabel("残差分位数")
+    paths.append(_save(fig, out_dir / "regression_qq.png"))
 
-    return _save(fig, out_path)
+    return paths
+
+
+def regression_figure(x, y, fitted, ci_lower, ci_upper, residual, meta: dict, out_path) -> str:
+    """兼容旧单图接口：返回回归拟合图路径。"""
+    return regression_figures(x, y, fitted, ci_lower, ci_upper, residual, meta, Path(out_path).parent)[0]
 
 
 def one_sample_t_figure(values, meta: dict, out_path) -> str:
@@ -368,32 +391,31 @@ def two_sample_t_figure(a, b, meta: dict, out_path) -> str:
     return _save(fig, out_path)
 
 
-def paired_t_figure(before, after, meta: dict, out_path) -> str:
-    """配对 t 检验：差值分布 + 配对连线图。"""
+def paired_t_figures(before, after, meta: dict, chart_dir) -> list[str]:
+    """配对 t 检验：拆分为 2 张独立图表（差值分布直方图、配对前后变化连线图）。"""
     before = _values_array(before)
     after = _values_array(after)
     diff = after - before
     name_before = meta.get("before_name", "前")
     name_after = meta.get("after_name", "后")
+    n_val = meta.get("n", diff.size)
+    p_str = _fmt_p(meta.get("p"))
+    out_dir = Path(chart_dir)
+    paths: list[str] = []
 
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4.3))
-    fig.suptitle(
-        f"配对 t 检验 · {name_before} → {name_after}（n={meta.get('n', diff.size)}，"
-        f"P={_fmt_p(meta.get('p'))}）",
-        fontsize=12,
-    )
-
-    ax = axes[0]
+    # 1) 差值分布
+    fig, ax = plt.subplots(figsize=(7.2, 4.6))
     ax.hist(diff, bins="auto", color=COLOR_FILL, edgecolor="white", alpha=0.9)
-    ax.axvline(0, color="#333333", linestyle="--", linewidth=1.2)
-    ax.axvline(diff.mean(), color=COLOR_ACCENT, linewidth=1.5,
-               label=f"差值均值 = {diff.mean():.6g}")
-    ax.set_title("差值分布（后 - 前）", fontsize=11)
+    ax.axvline(0, color="#333333", linestyle="--", linewidth=1.2, label="无变化 (0)")
+    ax.axvline(diff.mean(), color=COLOR_ACCENT, linewidth=1.5, label=f"差值均值 = {diff.mean():.6g}")
+    ax.set_title(f"配对差值分布（{name_after} - {name_before}，n={n_val}，P={p_str}）", fontsize=12)
     ax.set_xlabel("差值")
     ax.set_ylabel("频数")
     ax.legend(fontsize=8)
+    paths.append(_save(fig, out_dir / "paired_t_diff_hist.png"))
 
-    ax = axes[1]
+    # 2) 配对前后变化
+    fig, ax = plt.subplots(figsize=(6.8, 4.6))
     idx = _subsample_indices(before.size, max_points=1500)
     b_sub = before[idx]
     a_sub = after[idx]
@@ -404,13 +426,20 @@ def paired_t_figure(before, after, meta: dict, out_path) -> str:
         linewidth=0.9,
         alpha=0.7,
     )
-    ax.scatter(np.zeros(b_sub.size), b_sub, s=18, color=COLOR_MAIN, zorder=3)
-    ax.scatter(np.ones(a_sub.size), a_sub, s=18, color=COLOR_ACCENT, zorder=3)
+    ax.scatter(np.zeros(b_sub.size), b_sub, s=20, color=COLOR_MAIN, zorder=3)
+    ax.scatter(np.ones(a_sub.size), a_sub, s=20, color=COLOR_ACCENT, zorder=3)
     ax.set_xticks([0, 1])
     ax.set_xticklabels([name_before, name_after])
-    ax.set_title("配对前后变化", fontsize=11)
+    ax.set_title(f"配对前后变化 · {name_before} → {name_after}（n={n_val}）", fontsize=12)
     ax.set_ylabel("数值")
-    return _save(fig, out_path)
+    paths.append(_save(fig, out_dir / "paired_t_change.png"))
+
+    return paths
+
+
+def paired_t_figure(before, after, meta: dict, out_path) -> str:
+    """兼容旧单图接口：返回差值分布图路径。"""
+    return paired_t_figures(before, after, meta, Path(out_path).parent)[0]
 
 
 def anova_figure(groups: dict, meta: dict, out_path) -> str:
@@ -532,8 +561,8 @@ def kruskal_figure(groups: dict, meta: dict, out_path) -> str:
     return _save(fig, out_path)
 
 
-def capability_figure(values, meta: dict, out_path) -> str:
-    """过程能力图：直方图 + 规格限 + 组内/整体正态曲线 + 能力指数条形图。"""
+def capability_figures(values, meta: dict, chart_dir) -> list[str]:
+    """过程能力分析：拆分为 2 张独立图表（分布与规格限图、能力指数条形图）。"""
     x = _values_array(values)
     lsl = meta.get("lsl")
     usl = meta.get("usl")
@@ -542,33 +571,35 @@ def capability_figure(values, meta: dict, out_path) -> str:
     sd_within = meta.get("sd_within")
     sd_overall = meta.get("sd_overall")
     column = meta.get("column", "C1")
+    out_dir = Path(chart_dir)
+    paths: list[str] = []
 
-    fig, axes = plt.subplots(1, 2, figsize=(13, 4.4), gridspec_kw={"width_ratios": [2, 1]})
-    fig.suptitle(f"过程能力分析 · {column}", fontsize=12)
-
-    ax = axes[0]
+    # 1) 分布与规格限
+    fig, ax = plt.subplots(figsize=(8.2, 4.8))
     ax.hist(x, bins="auto", density=True, color=COLOR_FILL, edgecolor="white", alpha=0.9)
     if sd_overall and sd_overall > 0:
-        grid = np.linspace(min(x.min(), lsl if lsl is not None else x.min()),
-                           max(x.max(), usl if usl is not None else x.max()), 300)
-        ax.plot(grid, stats.norm.pdf(grid, mean, sd_overall), color="#e67e22", linewidth=1.4,
-                label="整体分布（Pp/Ppk）")
+        grid = np.linspace(
+            min(x.min(), lsl if lsl is not None else x.min()),
+            max(x.max(), usl if usl is not None else x.max()),
+            300,
+        )
+        ax.plot(grid, stats.norm.pdf(grid, mean, sd_overall), color="#e67e22", linewidth=1.5, label="整体分布（Pp/Ppk）")
         if sd_within and sd_within > 0:
-            ax.plot(grid, stats.norm.pdf(grid, mean, sd_within), color=COLOR_MAIN,
-                    linewidth=1.4, linestyle="--", label="组内分布（Cp/Cpk）")
+            ax.plot(grid, stats.norm.pdf(grid, mean, sd_within), color=COLOR_MAIN, linewidth=1.5, linestyle="--", label="组内分布（Cp/Cpk）")
     if lsl is not None:
         ax.axvline(lsl, color=COLOR_ACCENT, linestyle="--", linewidth=1.5, label=f"LSL = {lsl:g}")
     if usl is not None:
         ax.axvline(usl, color=COLOR_ACCENT, linestyle="--", linewidth=1.5, label=f"USL = {usl:g}")
     if target is not None:
         ax.axvline(target, color="#27ae60", linestyle=":", linewidth=1.5, label=f"目标 = {target:g}")
-    ax.axvline(mean, color="#555555", linestyle=":", linewidth=1.0, label=f"均值 = {mean:.6g}")
-    ax.set_title("分布与规格限", fontsize=11)
+    ax.axvline(mean, color="#555555", linestyle=":", linewidth=1.1, label=f"均值 = {mean:.6g}")
+    ax.set_title(f"过程能力分布与规格限 · {column}（n={x.size}）", fontsize=12)
     ax.set_xlabel(column)
     ax.set_ylabel("密度")
     ax.legend(fontsize=8, loc="best")
+    paths.append(_save(fig, out_dir / "capability_distribution.png"))
 
-    ax = axes[1]
+    # 2) 能力指数条形图
     labels = []
     values_bar = []
     for key, label in (("CP", "Cp"), ("CPK", "Cpk"), ("PP", "Pp"), ("PPK", "Ppk")):
@@ -580,26 +611,29 @@ def capability_figure(values, meta: dict, out_path) -> str:
         labels.append("Cpm")
         values_bar.append(float(meta["cpm"]))
     if labels:
-        colors = [COLOR_MAIN if value >= 1.33 else ("#e67e22" if value >= 1.0 else COLOR_ACCENT)
-                  for value in values_bar]
+        fig, ax = plt.subplots(figsize=(6.8, 4.2))
+        colors = [COLOR_MAIN if value >= 1.33 else ("#e67e22" if value >= 1.0 else COLOR_ACCENT) for value in values_bar]
         ax.barh(labels, values_bar, color=colors, height=0.55)
         for position, value in enumerate(values_bar):
             ax.text(value + 0.02, position, f"{value:.3f}", va="center", fontsize=9)
-        ax.axvline(1.0, color="#7f8c8d", linestyle=":", linewidth=1)
-        ax.axvline(1.33, color="#7f8c8d", linestyle="--", linewidth=1)
+        ax.axvline(1.0, color="#7f8c8d", linestyle=":", linewidth=1.1, label="1.00")
+        ax.axvline(1.33, color="#7f8c8d", linestyle="--", linewidth=1.1, label="1.33")
         ax.set_xlim(0, max(max(values_bar) * 1.25, 1.6))
-    ax.set_title("能力指数（虚线 1.00 / 1.33）", fontsize=10)
-    ax.set_xlabel("指数值")
-    ax.grid(axis="y", visible=False)
+        ax.set_title(f"过程能力指数 · {column}（参考线 1.00 / 1.33）", fontsize=12)
+        ax.set_xlabel("指数值")
+        ax.grid(axis="y", visible=False)
+        paths.append(_save(fig, out_dir / "capability_indices.png"))
 
-    return _save(fig, out_path)
+    return paths
 
 
-def control_chart_figure(data: dict, meta: dict, out_path) -> str:
-    """控制图：上图（Xbar / 单值），下图（R / MR）。
+def capability_figure(values, meta: dict, out_path) -> str:
+    """兼容旧单图接口：返回能力分布图路径。"""
+    return capability_figures(values, meta, Path(out_path).parent)[0]
 
-    红色圆点 = 超出 3σ 控制限（规则 1）；橙色三角 = 其他判异规则命中的点。
-    """
+
+def control_chart_figures(data: dict, meta: dict, chart_dir) -> list[str]:
+    """控制图：拆分为 2 张独立图表（Xbar / I 图 + R / MR 图）。"""
     points = data.get("points", [])
     center = data.get("center", [None, None])
     limits = data.get("limits", [None, None, None, None])
@@ -607,38 +641,33 @@ def control_chart_figure(data: dict, meta: dict, out_path) -> str:
     column = meta.get("column", "C1")
     subgroup = data.get("subgroup", 1)
     violations = data.get("violations") or {}
+    out_dir = Path(chart_dir)
 
     series_1 = [row[0] for row in points]
     series_2 = [row[1] if len(row) > 1 else None for row in points]
     index = np.arange(1, len(points) + 1)
 
-    fig, axes = plt.subplots(
-        2, 1, figsize=(12, 6.4), sharex=True,
-        gridspec_kw={"height_ratios": [2, 1]},
-    )
-    fig.suptitle(
-        f"{chart_type} 控制图 · {column}"
-        + (f"（子组大小 {subgroup}）" if chart_type == "Xbar-R" else ""),
-        fontsize=12,
-    )
-
-    def draw(ax, series, cl, lcl, ucl, title, ylabel, rule_map):
+    def _draw_single(series, cl, lcl, ucl, title, xlabel, ylabel, rule_map, filename) -> str:
+        fig, ax = plt.subplots(figsize=(10.2, 4.4))
         valid = [(i, value) for i, value in zip(index, series) if value is not None]
         xs = [item[0] for item in valid]
         ys = [item[1] for item in valid]
-        ax.plot(xs, ys, color=COLOR_MAIN, linewidth=1.1, marker="o", markersize=4)
+        ax.plot(xs, ys, color=COLOR_MAIN, linewidth=1.1, marker="o" if len(xs) <= 300 else None, markersize=4)
         ax.axhline(cl, color="#27ae60", linewidth=1.2, label=f"CL = {cl:.6g}")
-        ax.axhline(ucl, color=COLOR_ACCENT, linestyle="--", linewidth=1.2,
-                   label=f"UCL = {ucl:.6g}")
-        ax.axhline(lcl, color=COLOR_ACCENT, linestyle="--", linewidth=1.2,
-                   label=f"LCL = {lcl:.6g}")
+        ax.axhline(ucl, color=COLOR_ACCENT, linestyle="--", linewidth=1.2, label=f"UCL = {ucl:.6g}")
+        ax.axhline(lcl, color=COLOR_ACCENT, linestyle="--", linewidth=1.2, label=f"LCL = {lcl:.6g}")
 
         out_mask = [(x, y) for x, y in zip(xs, ys) if y > ucl or y < lcl]
         if out_mask:
-            ax.scatter([item[0] for item in out_mask], [item[1] for item in out_mask],
-                       color=COLOR_ACCENT, s=55, zorder=4, label="超限点（规则1）")
+            ax.scatter(
+                [item[0] for item in out_mask],
+                [item[1] for item in out_mask],
+                color=COLOR_ACCENT,
+                s=55,
+                zorder=4,
+                label="超限点（规则1）",
+            )
 
-        # 规则 2-8 命中的点（规则 1 已在上面标红）
         extra = {}
         for rule, positions in (rule_map or {}).items():
             if rule == 1:
@@ -649,22 +678,105 @@ def control_chart_figure(data: dict, meta: dict, out_path) -> str:
         if extra:
             positions = sorted(extra)
             values = [series[position - 1] for position in positions]
-            ax.scatter(positions, values, marker="^", s=60, color="#e67e22",
-                       zorder=5, label="其他判异点（规则2-8）")
+            ax.scatter(positions, values, marker="^", s=60, color="#e67e22", zorder=5, label="其他判异点（规则2-8）")
 
-        ax.set_title(title, fontsize=11)
+        ax.set_title(title, fontsize=12)
+        ax.set_xlabel(xlabel)
         ax.set_ylabel(ylabel)
+        ax.xaxis.set_major_locator(mticker.MaxNLocator(integer=True))
         ax.legend(fontsize=8, loc="best")
+        return _save(fig, out_dir / filename)
 
-    draw(axes[0], series_1, center[0], limits[0], limits[1],
-         "子组均值" if chart_type == "Xbar-R" else "单值", "数值",
-         violations.get("top") or {})
-    draw(axes[1], series_2, center[1], limits[2], limits[3],
-         "子组极差" if chart_type == "Xbar-R" else "移动极差", "数值",
-         violations.get("bottom") or {})
-    axes[1].set_xlabel("子组序号" if chart_type == "Xbar-R" else "观测序号")
-    axes[1].xaxis.set_major_locator(mticker.MaxNLocator(integer=True))
-    return _save(fig, out_path)
+    xlabel = "子组序号" if chart_type == "Xbar-R" else "观测序号"
+    if chart_type == "Xbar-R":
+        top_file, bottom_file = "xbar_chart.png", "r_chart.png"
+        top_title = f"Xbar 控制图（子组均值，n={subgroup}）· {column}"
+        bottom_title = f"R 控制图（子组极差，n={subgroup}）· {column}"
+    else:
+        top_file, bottom_file = "i_chart.png", "mr_chart.png"
+        top_title = f"I 控制图（单值）· {column}"
+        bottom_title = f"MR 控制图（移动极差）· {column}"
+
+    return [
+        _draw_single(series_1, center[0], limits[0], limits[1], top_title, xlabel, "数值", violations.get("top") or {}, top_file),
+        _draw_single(series_2, center[1], limits[2], limits[3], bottom_title, xlabel, "极差", violations.get("bottom") or {}, bottom_file),
+    ]
+
+
+def control_chart_figure(data: dict, meta: dict, out_path) -> str:
+    """兼容旧单图接口：返回主控制图路径。"""
+    return control_chart_figures(data, meta, Path(out_path).parent)[0]
+
+
+def gage_rr_figures(
+    measurements_by_operator: dict,
+    means_by_part: dict,
+    components: dict,
+    meta: dict,
+    chart_dir,
+) -> list[str]:
+    """Gage R&R：拆分为 3 张独立图表（方差分量贡献率、按操作员分布、各部件均值）。"""
+    out_dir = Path(chart_dir)
+    col = meta.get("column", "测量值")
+    pct_grr = meta.get("pct_grr", 0)
+    ndc = meta.get("ndc", "—")
+    paths: list[str] = []
+
+    # 1) 方差分量贡献率
+    fig, ax = plt.subplots(figsize=(6.8, 4.5))
+    labels = ["重复性", "再现性", "部件间"]
+    values = [
+        components.get("repeatability", 0.0),
+        components.get("reproducibility", 0.0),
+        components.get("part_to_part", 0.0),
+    ]
+    colors = [
+        "#27ae60" if label == "部件间" else ("#27ae60" if value < 10 else ("#e67e22" if value <= 30 else "#c0392b"))
+        for label, value in zip(labels, values)
+    ]
+    bars = ax.bar(labels, values, color=colors, width=0.52)
+    for bar, value in zip(bars, values):
+        ax.text(bar.get_x() + bar.get_width() / 2, value, f"{value:.2f}%", ha="center", va="bottom", fontsize=9)
+    ax.set_title(f"Gage R&R 方差分量贡献率 · {col}（%GRR={pct_grr:.2f}%，NDC={ndc}）", fontsize=11.5)
+    ax.set_ylabel("%贡献")
+    ax.grid(axis="x", visible=False)
+    paths.append(_save(fig, out_dir / "gage_rr_components.png"))
+
+    # 2) 按操作员的测量值分布
+    fig, ax = plt.subplots(figsize=(7.0, 4.5))
+    operator_labels = list(measurements_by_operator)
+    data = [_values_array(measurements_by_operator[label]) for label in operator_labels]
+    ax.boxplot(
+        data,
+        tick_labels=operator_labels,
+        widths=0.48,
+        patch_artist=True,
+        boxprops=dict(facecolor=COLOR_FILL),
+        medianprops=dict(color=COLOR_ACCENT, linewidth=1.4),
+    )
+    rng = np.random.default_rng(5)
+    for position, values_array in enumerate(data, start=1):
+        jitter = rng.uniform(-0.12, 0.12, size=values_array.size)
+        ax.scatter(position + jitter, values_array, s=18, color=COLOR_MAIN, alpha=0.72, zorder=3)
+    ax.set_title(f"Gage R&R 按操作员的测量值 · {col}", fontsize=12)
+    ax.set_xlabel("操作员")
+    ax.set_ylabel("测量值")
+    ax.grid(axis="x", visible=False)
+    paths.append(_save(fig, out_dir / "gage_rr_by_operator.png"))
+
+    # 3) 各部件均值折线（按操作员）
+    fig, ax = plt.subplots(figsize=(8.0, 4.5))
+    for operator, means in means_by_part.items():
+        xs = sorted(means)
+        ax.plot(xs, [means[x] for x in xs], marker="o", markersize=4, linewidth=1.3, label=str(operator))
+    ax.set_title(f"Gage R&R 各部件均值（按操作员）· {col}", fontsize=12)
+    ax.set_xlabel("部件")
+    ax.set_ylabel("平均测量值")
+    ax.xaxis.set_major_locator(mticker.MaxNLocator(integer=True))
+    ax.legend(fontsize=8, title="操作员")
+    paths.append(_save(fig, out_dir / "gage_rr_by_part.png"))
+
+    return paths
 
 
 def gage_rr_figure(
@@ -674,73 +786,10 @@ def gage_rr_figure(
     meta: dict,
     out_path,
 ) -> str:
-    """Gage R&R 三联图：方差分量贡献率、按操作员测量值、各部件均值折线。"""
-    fig, axes = plt.subplots(1, 3, figsize=(14, 4.5))
-    fig.suptitle(
-        f"测量系统分析（Gage R&R）· {meta.get('column', '测量值')}"
-        f"（%GRR = {meta.get('pct_grr', 0):.2f}%，NDC = {meta.get('ndc', '—')}）",
-        fontsize=12,
-    )
-
-    # 1) 方差分量贡献率
-    ax = axes[0]
-    labels = ["重复性", "再现性", "部件间"]
-    values = [
-        components.get("repeatability", 0.0),
-        components.get("reproducibility", 0.0),
-        components.get("part_to_part", 0.0),
-    ]
-    colors = []
-    for label, value in zip(labels, values):
-        if label == "部件间":
-            colors.append("#27ae60")  # 部件间占比高说明测量系统能区分部件
-        else:
-            colors.append(
-                "#27ae60" if value < 10 else ("#e67e22" if value <= 30 else "#c0392b")
-            )
-    bars = ax.bar(labels, values, color=colors, width=0.55)
-    for bar, value in zip(bars, values):
-        ax.text(bar.get_x() + bar.get_width() / 2, value, f"{value:.2f}%",
-                ha="center", va="bottom", fontsize=8)
-    ax.set_title("方差分量贡献率", fontsize=11)
-    ax.set_ylabel("%贡献")
-    ax.grid(axis="x", visible=False)
-
-    # 2) 按操作员的测量值分布
-    ax = axes[1]
-    operator_labels = list(measurements_by_operator)
-    data = [_values_array(measurements_by_operator[label]) for label in operator_labels]
-    ax.boxplot(
-        data,
-        tick_labels=operator_labels,
-        widths=0.5,
-        patch_artist=True,
-        boxprops=dict(facecolor=COLOR_FILL),
-        medianprops=dict(color=COLOR_ACCENT, linewidth=1.4),
-    )
-    rng = np.random.default_rng(5)
-    for position, values_array in enumerate(data, start=1):
-        jitter = rng.uniform(-0.12, 0.12, size=values_array.size)
-        ax.scatter(position + jitter, values_array, s=16, color=COLOR_MAIN, alpha=0.7, zorder=3)
-    ax.set_title("按操作员的测量值", fontsize=11)
-    ax.set_xlabel("操作员")
-    ax.set_ylabel("测量值")
-    ax.grid(axis="x", visible=False)
-
-    # 3) 各部件均值折线（每个操作员一条线）
-    ax = axes[2]
-    part_positions = sorted({position for means in means_by_part.values() for position in means})
-    for operator, means in means_by_part.items():
-        xs = sorted(means)
-        ax.plot(xs, [means[x] for x in xs], marker="o", markersize=3.5,
-                linewidth=1.2, label=str(operator))
-    ax.set_title("各部件均值（按操作员）", fontsize=11)
-    ax.set_xlabel("部件")
-    ax.set_ylabel("平均测量值")
-    ax.xaxis.set_major_locator(mticker.MaxNLocator(integer=True))
-    ax.legend(fontsize=8, title="操作员")
-
-    return _save(fig, out_path)
+    """兼容旧单图接口：返回方差分量贡献率图路径。"""
+    return gage_rr_figures(
+        measurements_by_operator, means_by_part, components, meta, Path(out_path).parent
+    )[0]
 
 
 def _level_tick(level: float) -> str:
