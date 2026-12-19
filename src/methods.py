@@ -318,7 +318,7 @@ def run_linear_regression(bridge, columns: Mapping[str, np.ndarray], ctx: dict) 
                 ci[:, 0],
                 ci[:, 1],
                 np.asarray(model.resid, dtype=float),
-                {"x_name": x_name, "y_name": y_name, "n": n, "r2": r2},
+                {"x_name": x_name, "y_name": y_name, "n": n, "r2": r2, "alpha": alpha},
                 Path(ctx["chart_dir"]) / "regression.png",
             )
         )
@@ -329,6 +329,11 @@ def run_linear_regression(bridge, columns: Mapping[str, np.ndarray], ctx: dict) 
         "charts": chart_paths,
         "raw": "",
     }
+
+
+def _ci_label(alpha: float) -> str:
+    """把显著性水平 α 格式化为置信水平百分比文本（如 0.05 -> 95%）。"""
+    return f"{(1.0 - float(alpha)) * 100:g}%"
 
 
 def _t_ci(mean: float, se: float, df: float, alpha: float) -> tuple[float, float]:
@@ -353,6 +358,7 @@ def run_one_sample_t(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> di
     se = sd / np.sqrt(n)
     df = n - 1
     ci_low, ci_high = _t_ci(mean, se, df, alpha)
+    ci_pct = _ci_label(alpha)
 
     metrics = {
         "样本量 N": n,
@@ -363,7 +369,7 @@ def run_one_sample_t(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> di
         "t 值": round(float(t_stat), 6),
         "自由度": df,
         "P 值": float(p_value),
-        "95% 置信区间": f"[{ci_low:.6g}, {ci_high:.6g}]",
+        f"{ci_pct} 置信区间": f"[{ci_low:.6g}, {ci_high:.6g}]",
     }
 
     if float(p_value) <= alpha:
@@ -376,7 +382,7 @@ def run_one_sample_t(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> di
             f"P 值 {fmt_num(p_value)} > α={alpha}，不能拒绝原假设：没有足够证据说明 "
             f"{name} 的均值不同于 μ0={fmt_num(mu0)}（样本均值 {fmt_num(mean)}）。"
         )
-    conclusion += f" 95% 置信区间为 [{ci_low:.6g}, {ci_high:.6g}]。"
+    conclusion += f" {ci_pct} 置信区间为 [{ci_low:.6g}, {ci_high:.6g}]。"
 
     chart_paths = []
     if ctx.get("make_charts", True):
@@ -392,6 +398,7 @@ def run_one_sample_t(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> di
                     "t": float(t_stat),
                     "df": df,
                     "p": float(p_value),
+                    "alpha": alpha,
                     "ci_low": ci_low,
                     "ci_high": ci_high,
                 },
@@ -426,6 +433,7 @@ def run_two_sample_t(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> di
         (var_a / n_a) ** 2 / (n_a - 1) + (var_b / n_b) ** 2 / (n_b - 1)
     )
     ci_low, ci_high = _t_ci(diff, se, df, alpha)
+    ci_pct = _ci_label(alpha)
 
     metrics = {
         f"{name_a} 样本量": n_a,
@@ -436,7 +444,7 @@ def run_two_sample_t(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> di
         "t 值": round(t_stat, 6),
         "自由度（Welch）": round(float(df), 4),
         "P 值": p_value,
-        "95% 置信区间（差值）": f"[{ci_low:.6g}, {ci_high:.6g}]",
+        f"{ci_pct} 置信区间（差值）": f"[{ci_low:.6g}, {ci_high:.6g}]",
     }
 
     if p_value <= alpha:
@@ -444,7 +452,7 @@ def run_two_sample_t(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> di
         conclusion = (
             f"P 值 {fmt_num(p_value)} ≤ α={alpha}，拒绝原假设：两组均值存在显著差异，"
             f"{name_a} 均值 {fmt_num(mean_a)} {direction} {name_b} 均值 {fmt_num(mean_b)}。"
-            f"均值差 95% 置信区间为 [{ci_low:.6g}, {ci_high:.6g}]。"
+            f"均值差 {ci_pct} 置信区间为 [{ci_low:.6g}, {ci_high:.6g}]。"
         )
     else:
         conclusion = (
@@ -498,6 +506,7 @@ def run_paired_t(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> dict:
     se = sd_diff / np.sqrt(n)
     df = n - 1
     ci_low, ci_high = _t_ci(mean_diff, se, df, alpha)
+    ci_pct = _ci_label(alpha)
 
     metrics = {
         "配对数 N": n,
@@ -506,7 +515,7 @@ def run_paired_t(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> dict:
         "t 值": round(t_stat, 6),
         "自由度": df,
         "P 值": p_value,
-        "95% 置信区间（差值）": f"[{ci_low:.6g}, {ci_high:.6g}]",
+        f"{ci_pct} 置信区间（差值）": f"[{ci_low:.6g}, {ci_high:.6g}]",
     }
 
     if p_value <= alpha:
@@ -514,7 +523,7 @@ def run_paired_t(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> dict:
         conclusion = (
             f"P 值 {fmt_num(p_value)} ≤ α={alpha}，拒绝原假设："
             f"{after_name} 相对 {before_name} 显著{direction}"
-            f"（平均变化 {fmt_num(mean_diff)}，95% CI [{ci_low:.6g}, {ci_high:.6g}]）。"
+            f"（平均变化 {fmt_num(mean_diff)}，{ci_pct} CI [{ci_low:.6g}, {ci_high:.6g}]）。"
         )
     else:
         conclusion = (

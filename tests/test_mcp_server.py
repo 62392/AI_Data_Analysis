@@ -180,6 +180,7 @@ class TestAnalysisTools(unittest.TestCase):
                     factors=["A", "B"],
                     response="响应",
                     make_charts=False,
+                    out_root=str(Path(tmp) / "reports"),
                 )
             )
             self.assertTrue(data["ok"], data)

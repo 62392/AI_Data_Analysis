@@ -232,12 +232,23 @@ def _regression_rule(result, metrics):
     return {"summary": summary, "highlights": highlights, "advice": advice}
 
 
+def _find_ci(metrics: dict, *prefixes: str):
+    """兼容不同置信水平（如 95% / 99% 置信区间）的指标查找。"""
+    for key, value in metrics.items():
+        text = str(key)
+        if "置信区间" in text and (not prefixes or any(prefix in text for prefix in prefixes)):
+            parsed = _parse_ci(value)
+            if parsed is not None:
+                return text, parsed
+    return None, None
+
+
 def _one_sample_t_rule(result, metrics):
     alpha = float(result.get("alpha") or 0.05)
     p_value = _num(metrics, "P 值")
     mean = _num(metrics, "样本均值")
     mu0 = _num(metrics, "原假设均值 μ0")
-    ci = _parse_ci(metrics.get("95% 置信区间"))
+    ci_label, ci = _find_ci(metrics)
     rejected = "拒绝原假设" in result.get("conclusion", "") and "不能拒绝" not in result.get(
         "conclusion", ""
     )
@@ -248,7 +259,7 @@ def _one_sample_t_rule(result, metrics):
     )
     highlights = [f"P 值 = {_fmt(p_value)}"]
     if ci:
-        highlights.append(f"均值 95% 置信区间 = [{ci[0]:.6g}, {ci[1]:.6g}]")
+        highlights.append(f"均值 {ci_label} = [{ci[0]:.6g}, {ci[1]:.6g}]")
         if mu0 is not None:
             contains = ci[0] <= mu0 <= ci[1]
             highlights.append(
@@ -265,7 +276,7 @@ def _two_sample_t_rule(result, metrics):
     alpha = float(result.get("alpha") or 0.05)
     p_value = _num(metrics, "P 值")
     diff = _num(metrics, "均值差")
-    ci = _parse_ci(metrics.get("95% 置信区间（差值）"))
+    ci_label, ci = _find_ci(metrics)
     columns = result.get("input", {}).get("columns") or ["组 A", "组 B"]
     name_a, name_b = (columns + ["组 A", "组 B"])[:2]
     rejected = "拒绝原假设" in result.get("conclusion", "") and "不能拒绝" not in result.get(
@@ -278,7 +289,7 @@ def _two_sample_t_rule(result, metrics):
     )
     highlights = [f"均值差 = {_fmt(diff)}，P = {_fmt(p_value)}"]
     if ci:
-        highlights.append(f"差值 95% 置信区间 = [{ci[0]:.6g}, {ci[1]:.6g}]")
+        highlights.append(f"{ci_label} = [{ci[0]:.6g}, {ci[1]:.6g}]")
         highlights.append("区间" + ("包含" if ci[0] <= 0 <= ci[1] else "不包含") + " 0（无差异）")
     advice = [
         "Welch 检验不假设方差齐，通常比合并方差 t 检验更稳健。",
@@ -292,7 +303,7 @@ def _paired_t_rule(result, metrics):
     alpha = float(result.get("alpha") or 0.05)
     p_value = _num(metrics, "P 值")
     mean_diff = _num(metrics, "差值均值（后 - 前）")
-    ci = _parse_ci(metrics.get("95% 置信区间（差值）"))
+    ci_label, ci = _find_ci(metrics)
     rejected = "拒绝原假设" in result.get("conclusion", "") and "不能拒绝" not in result.get(
         "conclusion", ""
     )
@@ -303,7 +314,7 @@ def _paired_t_rule(result, metrics):
     )
     highlights = [f"平均变化 = {_fmt(mean_diff)}，P = {_fmt(p_value)}"]
     if ci:
-        highlights.append(f"差值 95% 置信区间 = [{ci[0]:.6g}, {ci[1]:.6g}]")
+        highlights.append(f"{ci_label} = [{ci[0]:.6g}, {ci[1]:.6g}]")
     advice = [
         "配对设计可消除个体间差异，结论比独立样本比较更灵敏。",
         "注意是否存在顺序效应、学习效应或时间趋势，必要时设置对照。",

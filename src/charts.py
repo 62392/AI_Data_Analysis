@@ -50,6 +50,18 @@ def _values_array(values) -> np.ndarray:
     return np.asarray([float(v) for v in values], dtype=float)
 
 
+def _ci_pct(meta: dict) -> str:
+    alpha = float(meta.get("alpha", 0.05))
+    return f"{(1.0 - alpha) * 100:g}%"
+
+
+def _subsample_indices(n: int, max_points: int = 3000) -> np.ndarray:
+    """对超大规模散点/连线做等步长抽样，避免 matplotlib 渲染卡顿。"""
+    if n <= max_points:
+        return np.arange(n)
+    return np.linspace(0, n - 1, max_points, dtype=int)
+
+
 def describe_figure(values, meta: dict, out_path) -> str:
     """描述性统计三联图：直方图 + 箱线图 + 运行图（个体值时间序）。"""
     x = _values_array(values)
@@ -88,7 +100,8 @@ def describe_figure(values, meta: dict, out_path) -> str:
 
     ax = axes[2]
     order = np.arange(1, n + 1)
-    ax.plot(order, x, marker="o", markersize=4, color=COLOR_MAIN, linewidth=1.2)
+    idx = _subsample_indices(n, max_points=5000)
+    ax.plot(order[idx], x[idx], marker="o" if idx.size <= 300 else None, markersize=4, color=COLOR_MAIN, linewidth=1.2)
     ax.axhline(mean, color=COLOR_ACCENT, linestyle="--", linewidth=1.1, label="均值")
     if n >= 2:
         ax.axhline(mean + 2 * sd, color="#7f8c8d", linestyle=":", linewidth=1)
@@ -178,7 +191,8 @@ def correlation_figure(x, y, meta: dict, out_path) -> str:
     y = _values_array(y)
     fig, ax = plt.subplots(figsize=(7.0, 5.0))
 
-    ax.scatter(x, y, s=34, color=COLOR_MAIN, alpha=0.85, edgecolor="white", linewidth=0.5)
+    idx = _subsample_indices(x.size, max_points=5000)
+    ax.scatter(x[idx], y[idx], s=34, color=COLOR_MAIN, alpha=0.85, edgecolor="white", linewidth=0.5)
 
     if x.size >= 2 and np.ptp(x) > 0:
         slope, intercept = np.polyfit(x, y, 1)
@@ -239,7 +253,8 @@ def regression_figure(x, y, fitted, ci_lower, ci_upper, residual, meta: dict, ou
     )
 
     ax = axes[0]
-    ax.scatter(x, y, s=30, color=COLOR_MAIN, alpha=0.85, edgecolor="white", linewidth=0.5)
+    idx = _subsample_indices(x.size, max_points=5000)
+    ax.scatter(x[idx], y[idx], s=30, color=COLOR_MAIN, alpha=0.85, edgecolor="white", linewidth=0.5)
     ax.plot(x[order], fitted[order], color=COLOR_ACCENT, linewidth=1.6, label="拟合线")
     ax.fill_between(
         x[order],
@@ -247,7 +262,7 @@ def regression_figure(x, y, fitted, ci_lower, ci_upper, residual, meta: dict, ou
         ci_upper[order],
         color=COLOR_ACCENT,
         alpha=0.15,
-        label="95% 置信带",
+        label=f"{_ci_pct(meta)} 置信带",
     )
     ax.set_title("散点 + 拟合线", fontsize=11)
     ax.set_xlabel(x_name)
@@ -255,7 +270,7 @@ def regression_figure(x, y, fitted, ci_lower, ci_upper, residual, meta: dict, ou
     ax.legend(fontsize=8)
 
     ax = axes[1]
-    ax.scatter(fitted, residual, s=26, color=COLOR_MAIN, alpha=0.85)
+    ax.scatter(fitted[idx], residual[idx], s=26, color=COLOR_MAIN, alpha=0.85)
     ax.axhline(0, color=COLOR_ACCENT, linestyle="--", linewidth=1.1)
     ax.set_title("残差 vs 拟合值", fontsize=11)
     ax.set_xlabel("拟合值")
@@ -296,7 +311,7 @@ def one_sample_t_figure(values, meta: dict, out_path) -> str:
     lines = [f"n = {meta.get('n', x.size)}", f"t = {meta.get('t', 0):.4f}（df={meta.get('df', 0)}）"]
     lines.append(f"P = {_fmt_p(meta.get('p'))}")
     if meta.get("ci_low") is not None:
-        lines.append(f"95% CI = [{meta['ci_low']:.4g}, {meta['ci_high']:.4g}]")
+        lines.append(f"{_ci_pct(meta)} CI = [{meta['ci_low']:.4g}, {meta['ci_high']:.4g}]")
     ax.text(
         0.03, 0.97, "\n".join(lines), transform=ax.transAxes, va="top", fontsize=9,
         bbox=dict(boxstyle="round,pad=0.4", facecolor="white", edgecolor="#cccccc"),
@@ -326,8 +341,10 @@ def two_sample_t_figure(a, b, meta: dict, out_path) -> str:
     )
     rng = np.random.default_rng(7)
     for position, data in ((1, a), (2, b)):
-        jitter = rng.uniform(-0.12, 0.12, size=data.size)
-        ax.scatter(position + jitter, data, s=20, color=COLOR_MAIN, alpha=0.75, zorder=3)
+        idx = _subsample_indices(data.size, max_points=2000)
+        sample = data[idx]
+        jitter = rng.uniform(-0.12, 0.12, size=sample.size)
+        ax.scatter(position + jitter, sample, s=20, color=COLOR_MAIN, alpha=0.75, zorder=3)
         ax.scatter(position, data.mean(), marker="D", s=46, color=COLOR_ACCENT,
                    zorder=4, label="均值" if position == 1 else None)
 
@@ -376,10 +393,18 @@ def paired_t_figure(before, after, meta: dict, out_path) -> str:
     ax.legend(fontsize=8)
 
     ax = axes[1]
-    for i in range(before.size):
-        ax.plot([0, 1], [before[i], after[i]], color="#9aa7b0", linewidth=0.9, alpha=0.7)
-    ax.scatter(np.zeros(before.size), before, s=18, color=COLOR_MAIN, zorder=3)
-    ax.scatter(np.ones(after.size), after, s=18, color=COLOR_ACCENT, zorder=3)
+    idx = _subsample_indices(before.size, max_points=1500)
+    b_sub = before[idx]
+    a_sub = after[idx]
+    ax.plot(
+        np.vstack([np.zeros(b_sub.size), np.ones(b_sub.size)]),
+        np.vstack([b_sub, a_sub]),
+        color="#9aa7b0",
+        linewidth=0.9,
+        alpha=0.7,
+    )
+    ax.scatter(np.zeros(b_sub.size), b_sub, s=18, color=COLOR_MAIN, zorder=3)
+    ax.scatter(np.ones(a_sub.size), a_sub, s=18, color=COLOR_ACCENT, zorder=3)
     ax.set_xticks([0, 1])
     ax.set_xticklabels([name_before, name_after])
     ax.set_title("配对前后变化", fontsize=11)
@@ -403,8 +428,10 @@ def anova_figure(groups: dict, meta: dict, out_path) -> str:
     )
     rng = np.random.default_rng(11)
     for position, data in enumerate(arrays, start=1):
-        jitter = rng.uniform(-0.13, 0.13, size=data.size)
-        ax.scatter(position + jitter, data, s=20, color=COLOR_MAIN, alpha=0.75, zorder=3)
+        idx = _subsample_indices(data.size, max_points=2000)
+        sample = data[idx]
+        jitter = rng.uniform(-0.13, 0.13, size=sample.size)
+        ax.scatter(position + jitter, sample, s=20, color=COLOR_MAIN, alpha=0.75, zorder=3)
         ax.scatter(position, data.mean(), marker="D", s=46, color=COLOR_ACCENT, zorder=4)
 
     lines = [

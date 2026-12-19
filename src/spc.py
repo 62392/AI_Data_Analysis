@@ -125,10 +125,10 @@ def detect_rules(values, center, sigma, ucl=None, lcl=None) -> dict[int, list[in
         if all(abs(zi) <= 1 for zi in z[k - 14 : k + 1]):
             add(7, k)
 
-    # 规则 8：连续 8 点在 1σ 外（同侧）
+    # 规则 8：连续 8 点在 1σ 外（任一侧，与 Minitab Test 8 一致）
     for k in range(7, n):
         window = z[k - 7 : k + 1]
-        if all(zi > 1 for zi in window) or all(zi < -1 for zi in window):
+        if all(abs(zi) > 1 for zi in window):
             add(8, k)
 
     return {rule: points for rule, points in violations.items() if points}

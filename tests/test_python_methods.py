@@ -324,6 +324,35 @@ class TestCoreExcelIntegration(unittest.TestCase):
                     out_root=tmp_path / "reports",
                 )
 
+    def test_custom_alpha_updates_ci_label(self):
+        x = np.array([5.1, 5.3, 5.0, 5.4, 5.2, 5.15, 5.05, 5.35, 5.25, 5.12])
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_one_sample_t(
+                None,
+                {"数据": x},
+                {"alpha": 0.01, "chart_dir": Path(tmp), "make_charts": False, "params": {"popmean": 4.0}},
+            )
+        self.assertIn("99% 置信区间", result["metrics"])
+        self.assertNotIn("95% 置信区间", result["metrics"])
+        self.assertIn("99% 置信区间", result["conclusion"])
+
+    def test_run_analysis_reuses_in_memory_dataframe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            df = pd.DataFrame({"X": [1.0, 2.0, 3.0, 4.0], "Y": [2.0, 4.0, 6.0, 8.0]})
+            result = core.run_analysis(
+                file="in_memory.xlsx",
+                sheet="Sheet1",
+                columns=["X", "Y"],
+                method="相关性分析",
+                out_root=tmp_path / "reports",
+                make_charts=False,
+                interpret=False,
+                dataframe=df,
+            )
+            self.assertEqual(result["input"]["n"], 4)
+            self.assertAlmostEqual(result["metrics"]["Pearson 相关系数 r"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

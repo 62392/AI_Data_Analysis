@@ -248,6 +248,7 @@ def generate_doe_design(
     randomize: bool = True,
     randomize_base: int | None = None,
     include_rows: bool = False,
+    out_root: str | None = None,
 ) -> str:
     """生成 DOE 设计。"""
     try:
@@ -259,6 +260,7 @@ def generate_doe_design(
             fraction=int(fraction) if fraction is not None else None,
             randomize=bool(randomize),
             randomize_base=int(randomize_base) if randomize_base is not None else None,
+            out_root=_resolve_out_root(out_root),
         )
         payload = {
             key: result.get(key)
@@ -297,6 +299,7 @@ def analyze_doe(
     sheet: str | None = None,
     alpha: float = 0.05,
     make_charts: bool = True,
+    out_root: str | None = None,
 ) -> str:
     """DOE 数据分析便捷入口。"""
     try:
@@ -313,6 +316,7 @@ def analyze_doe(
             method="DOE 试验分析",
             alpha=float(alpha),
             make_charts=bool(make_charts),
+            out_root=_resolve_out_root(out_root),
         )
         return _ok(result=result)
     except Exception as exc:  # noqa: BLE001

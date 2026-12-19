@@ -73,6 +73,12 @@ class TestRules(unittest.TestCase):
         self.assertIn(8, violations)
         self.assertEqual(violations[8], [8])
 
+    def test_rule8_eight_beyond_1sigma_either_side(self):
+        # 连续 8 个点落在 ±1σ 之外（交替两侧，Minitab Test 8 混合模式）
+        violations = detect([1.5, -1.5] * 4)
+        self.assertIn(8, violations)
+        self.assertEqual(violations[8], [8])
+
     def test_stable_process_has_no_violation(self):
         values = [0.2, -0.2, 0.2, -0.2, 0.2, -0.2]
         self.assertEqual(detect(values), {})

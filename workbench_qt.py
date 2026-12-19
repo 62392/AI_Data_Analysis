@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, Signal
-from PySide6.QtGui import QStandardItem, QStandardItemModel
+from PySide6.QtGui import QImageReader, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -78,6 +78,10 @@ class ScopeDialog(QDialog):
         self.df = df
         self.filters = []
         self.rows = []
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(120)
+        self._preview_timer.timeout.connect(self.update_preview)
         self.setWindowTitle("筛选本次分析的数据范围")
         self.resize(760, 430)
         layout = QVBoxLayout(self)
@@ -134,9 +138,9 @@ class ScopeDialog(QDialog):
             value.setText(str(rule.get("value", "")))
         operator.currentTextChanged.connect(lambda op, field=value: field.setDisabled(op in ("为空", "非空")))
         remove.clicked.connect(lambda _checked=False, current=entry: self.remove_row(current))
-        value.textChanged.connect(self.update_preview)
-        operator.currentTextChanged.connect(self.update_preview)
-        column.currentIndexChanged.connect(self.update_preview)
+        value.textChanged.connect(self._schedule_preview)
+        operator.currentTextChanged.connect(self._schedule_preview)
+        column.currentIndexChanged.connect(self._schedule_preview)
         value.setDisabled(operator.currentText() in ("为空", "非空"))
 
     def remove_row(self, row):
@@ -160,6 +164,9 @@ class ScopeDialog(QDialog):
                 "value": row["value"].text().strip(),
             })
         return filters
+
+    def _schedule_preview(self, *_args):
+        self._preview_timer.start()
 
     def update_preview(self, *_args):
         try:
@@ -321,11 +328,17 @@ class QtWorkbench(QMainWindow):
         self.scope_df: pd.DataFrame | None = None
         self.row_filters: list[dict] = []
         self.column_selectors: list[QComboBox] = []
+        self.factor_list: QListWidget | None = None
+        self.response_combo: QComboBox | None = None
         self.last_result: dict | None = None
         self.last_result_kind: str | None = None
         self.thread_pool = QThreadPool.globalInstance()
         self.active_worker = None
         self.current_step = 0
+        self._hide_progress_timer = QTimer(self)
+        self._hide_progress_timer.setSingleShot(True)
+        self._hide_progress_timer.setInterval(1400)
+        self._hide_progress_timer.timeout.connect(self._hide_finished_progress)
         self._build_ui()
 
     def _build_ui(self):
@@ -373,6 +386,7 @@ class QtWorkbench(QMainWindow):
         self.design_button = QPushButton("生成 DOE 设计")
         self.design_button.clicked.connect(self.open_design_dialog)
         self.doe_analysis_button = QPushButton("DOE 数据分析")
+        self.doe_analysis_button.setEnabled(False)
         self.doe_analysis_button.clicked.connect(self.select_doe_analysis)
         source_grid.addWidget(QLabel("文件"), 0, 0)
         source_grid.addWidget(self.file_label, 0, 1, 1, 3)
@@ -611,16 +625,20 @@ class QtWorkbench(QMainWindow):
         if self.scope_df is None:
             return
         frame = self.scope_df.head(100)
-        self.table_model.clear()
-        self.table_model.setHorizontalHeaderLabels([str(name) for name in frame.columns])
-        self.table_model.setRowCount(len(frame))
-        self.table_model.setColumnCount(len(frame.columns))
-        for r, values in enumerate(frame.itertuples(index=False, name=None)):
-            for c, value in enumerate(values):
-                text = "" if pd.isna(value) else str(value)
-                item = QStandardItem(text)
-                item.setEditable(False)
-                self.table_model.setItem(r, c, item)
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table_model.clear()
+            self.table_model.setHorizontalHeaderLabels([str(name) for name in frame.columns])
+            self.table_model.setRowCount(len(frame))
+            self.table_model.setColumnCount(len(frame.columns))
+            for r, values in enumerate(frame.itertuples(index=False, name=None)):
+                for c, value in enumerate(values):
+                    text = "" if pd.isna(value) else str(value)
+                    item = QStandardItem(text)
+                    item.setEditable(False)
+                    self.table_model.setItem(r, c, item)
+        finally:
+            self.table.setUpdatesEnabled(True)
         self.preview_label.setText(
             f"显示前 {len(frame):,} 行 · 当前范围 {len(self.scope_df):,} / {len(self.df):,} 行"
         )
@@ -654,6 +672,8 @@ class QtWorkbench(QMainWindow):
         while self.selector_form.rowCount():
             self.selector_form.removeRow(0)
         self.column_selectors = []
+        self.factor_list = None
+        self.response_combo = None
         spec = core.get_method(label)
         self.method_hint.setText(
             f"{spec.description}\n引擎：{spec.engine} · 需要 {spec.column_requirement()} 列"
@@ -735,9 +755,7 @@ class QtWorkbench(QMainWindow):
                     used_columns.add(selected)
                 combo.blockSignals(False)
 
-    def _configuration_changed(self, *_args):
-        if self.last_result_kind == "analysis":
-            self._invalidate_analysis_result()
+    def _refresh_validation_state(self):
         if hasattr(self, "run_button") and self.active_worker is None:
             reason = self._analysis_block_reason()
             self.run_button.setEnabled(not reason)
@@ -749,6 +767,11 @@ class QtWorkbench(QMainWindow):
             )
             self.validation_label.style().unpolish(self.validation_label)
             self.validation_label.style().polish(self.validation_label)
+
+    def _configuration_changed(self, *_args):
+        if self.last_result_kind == "analysis":
+            self._invalidate_analysis_result()
+        self._refresh_validation_state()
         self._refresh_stepper()
 
     def _clear_current_result(self):
@@ -866,19 +889,29 @@ class QtWorkbench(QMainWindow):
             "visible": self.show_minitab.isChecked(),
             "params": params,
             "row_filters": list(self.row_filters),
+            "dataframe": self.df,
         })
         worker.signals.finished.connect(self.analysis_finished)
         worker.signals.failed.connect(self.analysis_failed)
         self.active_worker = worker
         self.thread_pool.start(worker)
 
-    def analysis_finished(self, result):
-        self.last_result = result
-        self.last_result_kind = "analysis"
-        self.run_button.setEnabled(True)
-        self._set_idle(f"分析完成 · n={result.get('input', {}).get('n', '—')}")
-        metrics = "".join(
-            f"<tr><th>{html.escape(str(name))}</th><td>{html.escape(format_metric_value(value))}</td></tr>"
+    def _render_result_html(self, result: dict) -> str:
+        """把统计结果、明细表、结论、AI 解读与图表渲染为 QTextBrowser HTML。"""
+        style = (
+            "<style>"
+            "body { font-family: 'Microsoft YaHei UI'; color: #1E293B; line-height: 1.5; }"
+            "h2 { color: #14263D; margin-bottom: 6px; }"
+            "h3 { color: #19344F; margin-top: 14px; margin-bottom: 6px; }"
+            "table { border-collapse: collapse; width: 100%; margin: 6px 0 12px 0; }"
+            "th, td { border: 1px solid #D8E1EC; padding: 5px 8px; text-align: left; }"
+            "th { background: #F1F5F9; color: #19344F; font-weight: 700; }"
+            ".chart-wrap { margin: 8px 0 12px 0; }"
+            "</style>"
+        )
+        metrics_rows = "".join(
+            f"<tr><th>{html.escape(str(name))}</th>"
+            f"<td>{html.escape(format_metric_value(value))}</td></tr>"
             for name, value in (result.get("metrics") or {}).items()
         )
         filters = result.get("input", {}).get("row_filters") or []
@@ -896,16 +929,70 @@ class QtWorkbench(QMainWindow):
                 + html.escape("；".join(rendered_filters))
                 + "</p>"
             )
+
+        tables_html = []
+        for table in result.get("tables") or []:
+            columns = table.get("columns") or []
+            rows = table.get("rows") or []
+            if not columns:
+                continue
+            title = html.escape(str(table.get("title") or "详细结果"))
+            header = "".join(f"<th>{html.escape(str(col))}</th>" for col in columns)
+            body_rows = []
+            for row in rows:
+                cells = "".join(
+                    "<td>"
+                    + html.escape(
+                        "—" if val is None or val == "" else format_metric_value(val)
+                    )
+                    + "</td>"
+                    for val in row
+                )
+                body_rows.append(f"<tr>{cells}</tr>")
+            tables_html.append(
+                f"<h3>{title}</h3><table><tr>{header}</tr>{''.join(body_rows)}</table>"
+            )
+
         interpretation = format_interpretation_text(result.get("interpretation") or {})
-        self.result_view.setHtml(
-            "<h2>" + html.escape(result.get("method", "分析结果")) + "</h2>"
+        max_img_width = max(480, self.result_view.viewport().width() - 48)
+        charts_html = []
+        for chart_path in result.get("charts") or []:
+            path = Path(chart_path)
+            if not path.is_file():
+                continue
+            img_size = QImageReader(str(path)).size()
+            width = min(img_size.width(), max_img_width) if img_size.isValid() and img_size.width() > 0 else max_img_width
+            url = html.escape(path.resolve().as_uri())
+            caption = html.escape(path.stem)
+            charts_html.append(
+                f'<div class="chart-wrap"><img src="{url}" width="{width}" alt="{caption}"></div>'
+            )
+
+        return (
+            style
+            + "<h2>" + html.escape(result.get("method", "分析结果")) + "</h2>"
             + f"<p><b>样本量：</b>{result.get('input', {}).get('n', '—')}　"
             + f"<b>耗时：</b>{result.get('duration_sec', '—')} 秒</p>"
             + filter_line
-            + "<table>" + metrics + "</table>"
+            + (f"<table>{metrics_rows}</table>" if metrics_rows else "")
+            + "".join(tables_html)
             + "<h3>结论</h3><p>" + html.escape(result.get("conclusion", "")) + "</p>"
-            + ("<h3>AI 解读与建议</h3><p>" + html.escape(interpretation).replace("\n", "<br>") + "</p>" if interpretation else "")
+            + (
+                "<h3>AI 解读与建议</h3><p>"
+                + html.escape(interpretation).replace("\n", "<br>")
+                + "</p>"
+                if interpretation
+                else ""
+            )
+            + (f"<h3>图表</h3>{''.join(charts_html)}" if charts_html else "")
         )
+
+    def analysis_finished(self, result):
+        self.last_result = result
+        self.last_result_kind = "analysis"
+        self.run_button.setEnabled(True)
+        self._set_idle(f"分析完成 · n={result.get('input', {}).get('n', '—')}")
+        self.result_view.setHtml(self._render_result_html(result))
         self.open_report_button.setEnabled(True)
         self.export_button.setEnabled(True)
         self._update_stepper(4)
@@ -996,6 +1083,7 @@ class QtWorkbench(QMainWindow):
         self._focus_analysis()
 
     def _set_busy(self, message):
+        self._hide_progress_timer.stop()
         self.status_label.setText(message)
         self.task_state_label.setText(message)
         self.task_progress.setRange(0, 0)
@@ -1032,8 +1120,9 @@ class QtWorkbench(QMainWindow):
         for button in self._step_buttons:
             button.setEnabled(True)
         self.active_worker = None
-        self._configuration_changed()
-        QTimer.singleShot(1400, self._hide_finished_progress)
+        self._refresh_validation_state()
+        self._refresh_stepper()
+        self._hide_progress_timer.start()
 
     def _hide_finished_progress(self):
         if self.active_worker is None:
@@ -1047,9 +1136,9 @@ class QtWorkbench(QMainWindow):
         self.params_edit.setEnabled(enabled and bool(spec.params))
         for combo in self.column_selectors:
             combo.setEnabled(enabled)
-        if hasattr(self, "factor_list"):
+        if self.factor_list is not None:
             self.factor_list.setEnabled(enabled)
-        if hasattr(self, "response_combo"):
+        if self.response_combo is not None:
             self.response_combo.setEnabled(enabled)
 
     def _update_stepper(self, step):
@@ -1116,6 +1205,7 @@ class QtWorkbench(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+        self._hide_progress_timer.stop()
         event.accept()
 
 

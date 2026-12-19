@@ -144,6 +144,58 @@ class TestQtWorkbench(unittest.TestCase):
         self.assertEqual(dialog.selected_formats(), ["docx", "xlsx"])
         dialog.close()
 
+    def test_switching_from_doe_to_fixed_method_and_completing_analysis_keeps_result(self):
+        window = QtWorkbench()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            excel = tmp_path / "data.xlsx"
+            pd.DataFrame(
+                {"A": [-1, 1, -1, 1], "B": [-1, -1, 1, 1], "响应": [10.0, 12.0, 14.0, 18.0]}
+            ).to_excel(excel, index=False)
+            window.file_path = str(excel)
+            window.load_sheet("Sheet1")
+
+            # 先切换到 DOE（创建 factor_list / response_combo），再切回固定列方法
+            window.method_combo.setCurrentText("DOE 试验分析")
+            self.assertIsNotNone(window.factor_list)
+            window.method_combo.setCurrentText("相关性分析")
+            self.assertIsNone(window.factor_list)
+            self.assertIsNone(window.response_combo)
+
+            # _set_busy / _set_idle 不应因旧 Qt 控件指针崩溃
+            window._set_busy("测试忙碌态…")
+            window._set_idle("测试就绪")
+
+            from PySide6.QtGui import QImage
+
+            chart_file = tmp_path / "chart.png"
+            image = QImage(16, 16, QImage.Format.Format_ARGB32)
+            image.fill(0)
+            self.assertTrue(image.save(str(chart_file)))
+            fake_result = {
+                "method": "相关性分析",
+                "input": {"n": 4, "row_filters": []},
+                "duration_sec": 0.12,
+                "metrics": {"Pearson 相关系数 r": 0.99},
+                "tables": [{"title": "详细表", "columns": ["项", "值"], "rows": [["A", 1.5]]}],
+                "conclusion": "测试结论",
+                "interpretation": {"provider": "rules", "summary": "测试解读", "highlights": [], "advice": []},
+                "charts": [str(chart_file)],
+                "run_dir": str(tmp_path),
+            }
+            window.analysis_finished(fake_result)
+
+            # 结果保留，不会在 _set_idle 时被误清除
+            self.assertIsNotNone(window.last_result)
+            self.assertEqual(window.last_result_kind, "analysis")
+            self.assertTrue(window.open_report_button.isEnabled())
+            self.assertTrue(window.export_button.isEnabled())
+            self.assertIn("分析完成", window.status_label.text())
+            rendered_html = window.result_view.toHtml()
+            self.assertIn("详细表", rendered_html)
+            self.assertIn("<img", rendered_html)
+        window.close()
+
 
 if __name__ == "__main__":
     unittest.main()

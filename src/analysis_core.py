@@ -79,6 +79,8 @@ def list_columns(file, sheet=None) -> list[dict]:
 
 def apply_row_filters(df: pd.DataFrame, filters=None) -> pd.DataFrame:
     """按列序号应用 AND 条件，返回原 DataFrame 的行子集。"""
+    if not filters:
+        return df
     mask = pd.Series(True, index=df.index)
     for rule in filters or []:
         try:
@@ -145,13 +147,21 @@ def _resolve_column(df: pd.DataFrame, column) -> int:
     )
 
 
-def _extract_columns(file, sheet, columns, kinds=None, filters=None) -> list[tuple[str, np.ndarray]]:
+def _extract_columns(
+    file,
+    sheet,
+    columns,
+    kinds=None,
+    filters=None,
+    dataframe: pd.DataFrame | None = None,
+) -> list[tuple[str, np.ndarray]]:
     """读取所选列，并按行对齐（多列分析时成对剔除缺失值）。
 
     ``kinds`` 指定每列类型（``"numeric"`` / ``"category"``），默认全部数值。
     分类列保留为字符串数组（用于方差分析的分组列等）。
     """
-    df = apply_row_filters(read_sheet(file, sheet), filters)
+    source_df = dataframe if dataframe is not None else read_sheet(file, sheet)
+    df = apply_row_filters(source_df, filters)
     if df.empty:
         raise AnalysisError("筛选条件没有匹配的数据行")
     indices = []
@@ -250,6 +260,7 @@ def run_analysis(
     params: dict | None = None,
     interpret: bool = True,
     row_filters: list[dict] | None = None,
+    dataframe: pd.DataFrame | None = None,
 ) -> dict:
     """执行一次完整分析：读数据 → 调用引擎 → 出图 → 生成报告目录。
 
@@ -306,7 +317,12 @@ def run_analysis(
         raise AnalysisError(f"方法 {spec.label} 缺少必需参数：{labels}")
 
     resolved = _extract_columns(
-        file, sheet, column_list, spec.column_kinds or None, row_filters
+        file,
+        sheet,
+        column_list,
+        spec.column_kinds or None,
+        row_filters,
+        dataframe=dataframe,
     )
     named_columns: dict[str, np.ndarray] = {}
     for name, values in resolved:

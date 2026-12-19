@@ -335,9 +335,15 @@ class MinitabBridge:
                 ) as stream:
                     path = Path(stream.name)
                     written = 0
+                    chunk: list[str] = []
                     for value in values:
-                        stream.write(f"{float(value)!r}\n")
+                        chunk.append(repr(float(value)))
                         written += 1
+                        if len(chunk) >= 10_000:
+                            stream.write("\n".join(chunk) + "\n")
+                            chunk.clear()
+                    if chunk:
+                        stream.write("\n".join(chunk) + "\n")
                 if not written:
                     raise BridgeError("没有可写入 Minitab 的数值数据")
                 # READ 的 FILE 子命令由 Minitab 直接读取文本文件，避开
@@ -347,7 +353,7 @@ class MinitabBridge:
                 if isinstance(exc, BridgeError):
                     raise
                 raise BridgeError(
-                    f"无法通过临时文件导入 {len(numbers)} 行数据："
+                    f"无法通过临时文件导入 {row_count} 行数据："
                     f"{type(exc).__name__}: {exc}"
                 ) from exc
             finally:
