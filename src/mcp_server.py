@@ -176,13 +176,13 @@ def list_sheets(file: str) -> str:
 @server.tool(
     description="列出工作表各列：序号、名称、有效数值个数、总行数和是否为数值列。"
 )
-def list_columns(file: str, sheet: str | None = None) -> str:
+def list_columns(file: str, sheet: str | None = None, header_row: int = 1) -> str:
     """列出列信息。"""
     try:
         path = _resolve_file(file)
         resolved_sheet = _first_sheet(path, sheet)
-        columns = core.list_columns(path, resolved_sheet)
-        return _ok(file=str(path), sheet=resolved_sheet or "", columns=columns)
+        columns = core.list_columns(path, resolved_sheet, header_row=int(header_row))
+        return _ok(file=str(path), sheet=resolved_sheet or "", header_row=int(header_row), columns=columns)
     except Exception as exc:  # noqa: BLE001
         return _error(exc)
 
@@ -193,16 +193,17 @@ def list_columns(file: str, sheet: str | None = None) -> str:
         "离群点个数和快速正态性初筛，辅助决定合适的统计方法与图表。"
     )
 )
-def profile_data(file: str, sheet: str | None = None) -> str:
+def profile_data(file: str, sheet: str | None = None, header_row: int = 1) -> str:
     """全表列画像与数据体检。"""
     try:
         path = _resolve_file(file)
         resolved_sheet = _first_sheet(path, sheet)
-        df = core.read_sheet(path, resolved_sheet)
+        df = core.read_sheet(path, resolved_sheet, header_row=int(header_row))
         profiles = planner.profile_dataframe(df)
         return _ok(
             file=str(path),
             sheet=resolved_sheet or "",
+            header_row=int(header_row),
             rows=int(len(df)),
             columns=profiles,
         )
@@ -225,12 +226,13 @@ def screen_factors(
     alpha: float = 0.05,
     make_charts: bool = True,
     out_root: str | None = None,
+    header_row: int = 1,
 ) -> str:
     """多因子关键原因筛查。"""
     try:
         path = _resolve_file(file)
         resolved_sheet = _first_sheet(path, sheet)
-        df = core.read_sheet(path, resolved_sheet)
+        df = core.read_sheet(path, resolved_sheet, header_row=int(header_row))
         target_idx = core._resolve_column(df, target)
         if factors:
             factor_indices = [core._resolve_column(df, col) for col in factors]
@@ -293,6 +295,7 @@ def run_analysis(
     make_charts: bool = True,
     visible: bool = False,
     out_root: str | None = None,
+    header_row: int = 1,
 ) -> str:
     """执行分析并返回完整结果。"""
     try:
@@ -312,6 +315,7 @@ def run_analysis(
             params=params or {},
             row_filters=row_filters or [],
             interpret=bool(interpret),
+            header_row=int(header_row),
         )
         return _ok(result=result)
     except Exception as exc:  # noqa: BLE001

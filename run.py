@@ -37,6 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--file", help="数据文件路径（.xlsx/.xlsm/.csv）")
     parser.add_argument("--sheet", help="工作表名称（默认第一个）")
+    parser.add_argument("--header-row", type=int, default=1, help="表头所在行号（从 1 开始，默认 1）")
     parser.add_argument(
         "--column",
         action="append",
@@ -231,7 +232,7 @@ def main(argv=None) -> int:
 
         sheet = args.sheet
         if args.list_columns:
-            columns = core.list_columns(args.file, sheet)
+            columns = core.list_columns(args.file, sheet, header_row=args.header_row)
             if args.json:
                 print(json.dumps(columns, ensure_ascii=False, indent=2))
             else:
@@ -261,6 +262,7 @@ def main(argv=None) -> int:
             params=_parse_params(args.param),
             row_filters=[json.loads(item) for item in args.row_filter],
             interpret=not args.no_interpret,
+            header_row=args.header_row,
         )
         if args.export:
             result["exports"] = export_report(result, formats=args.export)

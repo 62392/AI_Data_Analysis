@@ -37,14 +37,25 @@ def _is_csv(file) -> bool:
     return isinstance(file, (str, Path)) and Path(file).suffix.lower() == ".csv"
 
 
-def _read_csv(file) -> pd.DataFrame:
+def _normalize_header_row(header_row: int = 1) -> int:
+    try:
+        value = int(header_row)
+    except (TypeError, ValueError) as exc:
+        raise AnalysisError(f"表头行号必须是正整数，收到：{header_row!r}") from exc
+    if value < 1:
+        raise AnalysisError(f"表头行号必须 ≥ 1，当前为 {value}")
+    return value
+
+
+def _read_csv(file, *, header_row: int = 1) -> pd.DataFrame:
     path = Path(file)
     if not path.exists():
         raise AnalysisError(f"找不到数据文件：{file}")
+    header_idx = _normalize_header_row(header_row) - 1
     last_exc: Exception | None = None
     for encoding in _CSV_ENCODINGS:
         try:
-            return pd.read_csv(path, encoding=encoding)
+            return pd.read_csv(path, encoding=encoding, header=header_idx)
         except UnicodeDecodeError as exc:
             last_exc = exc
             continue
@@ -67,17 +78,19 @@ def list_sheets(file) -> list[str]:
         raise AnalysisError(f"读取 Excel 失败：{type(exc).__name__}: {exc}") from exc
 
 
-def read_sheet(file, sheet=None) -> pd.DataFrame:
+def read_sheet(file, sheet=None, *, header_row: int = 1) -> pd.DataFrame:
+    header_idx = _normalize_header_row(header_row) - 1
     if _is_csv(file):
         if sheet not in (None, "", 0, _CSV_SHEET_NAME):
             raise AnalysisError(
                 f"CSV 文件只包含单一数据表（可用工作表：{_CSV_SHEET_NAME}），收到：{sheet!r}"
             )
-        return _read_csv(file)
+        return _read_csv(file, header_row=header_idx + 1)
     try:
         return pd.read_excel(
             file,
             sheet_name=sheet if sheet is not None else 0,
+            header=header_idx,
             engine="openpyxl",
         )
     except FileNotFoundError as exc:
@@ -91,9 +104,28 @@ def read_sheet(file, sheet=None) -> pd.DataFrame:
         raise AnalysisError(f"读取 Excel 失败：{type(exc).__name__}: {exc}") from exc
 
 
-def list_columns(file, sheet=None) -> list[dict]:
+def suggest_header_row(df: pd.DataFrame, current_header_row: int = 1, max_scan: int = 8) -> int | None:
+    """当当前表头含大量 Unnamed 列时，从前几行中启发式建议真实表头行号（1 基）。"""
+    if df.empty or df.shape[1] < 2:
+        return None
+    unnamed_ratio = sum(1 for col in df.columns if str(col).startswith("Unnamed:")) / df.shape[1]
+    if unnamed_ratio < 0.5:
+        return None
+    limit = min(max_scan, len(df))
+    for offset in range(limit):
+        row = df.iloc[offset]
+        non_null = int(row.notna().sum())
+        if non_null >= max(2, int(df.shape[1] * 0.5)):
+            # 表头行通常以非纯数字文本为主
+            numeric_cnt = int(pd.to_numeric(row, errors="coerce").notna().sum())
+            if numeric_cnt < non_null * 0.6:
+                return int(current_header_row) + offset + 1
+    return None
+
+
+def list_columns(file, sheet=None, *, header_row: int = 1) -> list[dict]:
     """列出所有列及有效数值个数，供 GUI/CLI 选择。"""
-    df = read_sheet(file, sheet)
+    df = read_sheet(file, sheet, header_row=header_row)
     columns = []
     for index in range(df.shape[1]):
         series = df.iloc[:, index]
@@ -188,13 +220,18 @@ def _extract_columns(
     kinds=None,
     filters=None,
     dataframe: pd.DataFrame | None = None,
+    header_row: int = 1,
 ) -> list[tuple[str, np.ndarray]]:
     """读取所选列，并按行对齐（多列分析时成对剔除缺失值）。
 
     ``kinds`` 指定每列类型（``"numeric"`` / ``"category"``），默认全部数值。
     分类列保留为字符串数组（用于方差分析的分组列等）。
     """
-    source_df = dataframe if dataframe is not None else read_sheet(file, sheet)
+    source_df = (
+        dataframe
+        if dataframe is not None
+        else read_sheet(file, sheet, header_row=header_row)
+    )
     df = apply_row_filters(source_df, filters)
     if df.empty:
         raise AnalysisError("筛选条件没有匹配的数据行")
@@ -295,6 +332,7 @@ def run_analysis(
     interpret: bool = True,
     row_filters: list[dict] | None = None,
     dataframe: pd.DataFrame | None = None,
+    header_row: int = 1,
 ) -> dict:
     """执行一次完整分析：读数据 → 调用引擎 → 出图 → 生成报告目录。
 
@@ -350,6 +388,7 @@ def run_analysis(
         labels = "、".join(f"{key}（{required[key]}）" for key in missing)
         raise AnalysisError(f"方法 {spec.label} 缺少必需参数：{labels}")
 
+    header_row = _normalize_header_row(header_row)
     resolved = _extract_columns(
         file,
         sheet,
@@ -357,6 +396,7 @@ def run_analysis(
         spec.column_kinds or None,
         row_filters,
         dataframe=dataframe,
+        header_row=header_row,
     )
     named_columns: dict[str, np.ndarray] = {}
     for name, values in resolved:
@@ -408,6 +448,7 @@ def run_analysis(
         "input": {
             "file": str(file),
             "sheet": str(sheet) if sheet is not None else "",
+            "header_row": header_row,
             "columns": [name for name, _ in resolved],
             "n": int(resolved[0][1].size),
             "row_filters": list(row_filters or []),

@@ -319,6 +319,31 @@ class TestQtWorkbench(unittest.TestCase):
             self.assertGreaterEqual(window.explore_factors_list.height(), 100)
         window.close()
 
+    def test_manual_header_row_reloads_real_columns_and_shows_hint(self):
+        window = QtWorkbench()
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "titled.csv"
+            csv_path.write_text(
+                "数据收集记录表,,\n序列,温度,厚度\n1,175,10.1\n2,178,10.4\n3,180,10.8\n4,182,11.0\n",
+                encoding="utf-8-sig",
+            )
+            window.file_path = str(csv_path)
+            window.load_sheet("CSV", header_row=1)
+            # 第 1 行是大标题时，提示建议调为第 2 行
+            self.assertIn("第 2 行", window.status_label.text())
+            self.assertTrue(window.header_row_spin.isEnabled())
+
+            # 手动切换到第 2 行作为表头后，立即加载出真实列名
+            window.load_sheet("CSV", header_row=2)
+            self.assertEqual(window.header_row, 2)
+            self.assertEqual(window.header_row_spin.value(), 2)
+            self.assertEqual(list(window.df.columns), ["序列", "温度", "厚度"])
+            # 序列被识别为序号列，默认目标 Y 自动跳过第 1 列并选中非序号数值列
+            self.assertIn("温度", window.explore_target_combo.currentText())
+            items_text = [window.explore_target_combo.itemText(i) for i in range(window.explore_target_combo.count())]
+            self.assertTrue(any("厚度" in text for text in items_text))
+        window.close()
+
 
 if __name__ == "__main__":
     unittest.main()

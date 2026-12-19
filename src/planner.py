@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
 
-_ID_NAME_RE = re.compile(r"^(序号|编号|id|index|no\.?|row|行号|标准序|运行序)$", re.IGNORECASE)
+_ID_NAME_RE = re.compile(r"^(序号|序列|编号|id|index|no\.?|row|行号|标准序|运行序)$", re.IGNORECASE)
 
 
 def _is_datetime_series(series: pd.Series) -> bool:

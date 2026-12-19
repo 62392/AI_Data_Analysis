@@ -428,6 +428,52 @@ class TestCoreExcelIntegration(unittest.TestCase):
                 self.assertEqual(result["input"]["n"], 5)
                 self.assertGreater(result["metrics"]["Pearson 相关系数 r"], 0.99)
 
+    def test_custom_header_row_excel_and_csv(self):
+        import openpyxl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # 模拟带合并大标题行（第 1 行）+ 真实表头（第 2 行）的 Excel
+            xlsx = tmp_path / "banner.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "data"
+            ws.append(["数据收集记录表", None, None])
+            ws.append(["序列", "温度", "厚度"])
+            for i in range(1, 6):
+                ws.append([i, 170 + i * 2, 10.0 + i * 0.5])
+            wb.save(xlsx)
+
+            df_default = core.read_sheet(xlsx, "data", header_row=1)
+            self.assertEqual(core.suggest_header_row(df_default, 1), 2)
+
+            cols = core.list_columns(xlsx, "data", header_row=2)
+            self.assertEqual([c["name"] for c in cols], ["序列", "温度", "厚度"])
+
+            res = core.run_analysis(
+                file=xlsx,
+                sheet="data",
+                columns=["温度", "厚度"],
+                method="相关性分析",
+                header_row=2,
+                out_root=tmp_path / "reports",
+                make_charts=False,
+                interpret=False,
+            )
+            self.assertEqual(res["input"]["header_row"], 2)
+            self.assertEqual(res["input"]["n"], 5)
+            self.assertGreater(res["metrics"]["Pearson 相关系数 r"], 0.99)
+
+            # CSV 同样支持 header_row=2
+            csv_file = tmp_path / "banner.csv"
+            csv_file.write_text("报表总标题,,\nX,Y,分组\n1,2,A\n2,4,A\n3,6,B\n", encoding="utf-8-sig")
+            df_csv = core.read_sheet(csv_file, "CSV", header_row=2)
+            self.assertEqual(list(df_csv.columns), ["X", "Y", "分组"])
+            self.assertEqual(len(df_csv), 3)
+
+            with self.assertRaises(core.AnalysisError):
+                core.read_sheet(csv_file, "CSV", header_row=0)
+
 
 if __name__ == "__main__":
     unittest.main()

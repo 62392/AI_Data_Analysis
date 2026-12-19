@@ -394,6 +394,7 @@ class QtWorkbench(QMainWindow):
         self.setMinimumSize(1120, 740)
         self.file_path: str | None = None
         self.sheet: str | None = None
+        self.header_row: int = 1
         self.output_root: Path = Path(REPORTS_DIR)
         self.df: pd.DataFrame | None = None
         self.scope_df: pd.DataFrame | None = None
@@ -476,9 +477,19 @@ class QtWorkbench(QMainWindow):
         row_scope = QHBoxLayout()
         row_scope.setSpacing(10)
         self.sheet_combo = QComboBox()
-        self.sheet_combo.setMinimumWidth(160)
-        self.sheet_combo.setMaximumWidth(220)
+        self.sheet_combo.setMinimumWidth(145)
+        self.sheet_combo.setMaximumWidth(200)
         self.sheet_combo.currentTextChanged.connect(self.load_sheet_async)
+        self.header_row_spin = QSpinBox()
+        self.header_row_spin.setRange(1, 50)
+        self.header_row_spin.setValue(1)
+        self.header_row_spin.setPrefix("第 ")
+        self.header_row_spin.setSuffix(" 行")
+        self.header_row_spin.setMinimumHeight(32)
+        self.header_row_spin.setMinimumWidth(88)
+        self.header_row_spin.setEnabled(False)
+        self.header_row_spin.setToolTip("指定列名所在行号（Excel 带合并大标题行时可改为第 2 行或更高）")
+        self.header_row_spin.valueChanged.connect(self._on_header_row_changed)
         self.scope_button = QPushButton("筛选数据范围")
         self.scope_button.setEnabled(False)
         self.scope_button.clicked.connect(self.open_scope)
@@ -487,15 +498,17 @@ class QtWorkbench(QMainWindow):
         self.output_dir_label = QLabel(str(self.output_root))
         self.output_dir_label.setObjectName("muted")
         self.output_dir_label.setToolTip(str(self.output_root))
-        self.output_dir_label.setMinimumWidth(140)
+        self.output_dir_label.setMinimumWidth(120)
         self.output_dir_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.choose_output_button = QPushButton("选择输出目录")
         self.choose_output_button.clicked.connect(self.choose_output_dir)
         row_scope.addWidget(QLabel("工作表"))
         row_scope.addWidget(self.sheet_combo)
+        row_scope.addWidget(QLabel("表头行"))
+        row_scope.addWidget(self.header_row_spin)
         row_scope.addWidget(self.scope_button)
         row_scope.addWidget(self.scope_summary)
-        row_scope.addSpacing(14)
+        row_scope.addSpacing(12)
         row_scope.addWidget(QLabel("输出目录"))
         row_scope.addWidget(self.output_dir_label, 1)
         row_scope.addWidget(self.choose_output_button)
@@ -841,7 +854,7 @@ class QtWorkbench(QMainWindow):
         """在后台线程读取工作表列表及首个工作表，避免大文件阻塞界面。"""
         def _read_initial(file_path: str):
             sheets = core.list_sheets(file_path)
-            first_df = core.read_sheet(file_path, sheets[0]) if sheets else None
+            first_df = core.read_sheet(file_path, sheets[0], header_row=1) if sheets else None
             return file_path, sheets, first_df
 
         self._set_busy("正在读取数据文件…")
@@ -856,6 +869,10 @@ class QtWorkbench(QMainWindow):
         self.file_path = path
         self.file_label.setText(path)
         self.sheet = None
+        self.header_row = 1
+        self.header_row_spin.blockSignals(True)
+        self.header_row_spin.setValue(1)
+        self.header_row_spin.blockSignals(False)
         self.current_step = 0
         self.df = None
         self.scope_df = None
@@ -867,50 +884,79 @@ class QtWorkbench(QMainWindow):
         self.sheet_combo.addItems(sheets)
         self.sheet_combo.blockSignals(False)
         if sheets and first_df is not None:
-            self._apply_loaded_sheet(sheets[0], first_df)
-            self._set_idle(f"数据已加载 · {len(first_df):,} 行 / {len(first_df.columns)} 列")
+            self._apply_loaded_sheet(sheets[0], first_df, header_row=1)
+            self._set_idle(self.status_label.text())
         else:
             self.preview_label.setText("工作簿中没有可读取的工作表")
             self._update_stepper(0)
             self._set_idle("未找到可用工作表")
 
-    def load_sheet_async(self, sheet: str):
-        """切换工作表时在后台线程加载，避免大表冻结主线程。"""
-        if not self.file_path or not sheet or sheet == self.sheet:
+    def _on_header_row_changed(self, value: int):
+        if not self.file_path or not self.sheet or value == self.header_row:
             return
-        self._set_busy(f"正在读取工作表 {sheet}…")
-        worker = CallableWorker(lambda fp, sh: (sh, core.read_sheet(fp, sh)), self.file_path, sheet)
+        self.load_sheet_async(self.sheet, header_row=value, force=True)
+
+    def load_sheet_async(self, sheet: str, header_row: int | None = None, force: bool = False):
+        """切换工作表或表头行时在后台线程加载，避免大表冻结主线程。"""
+        target_header = int(header_row if header_row is not None else self.header_row_spin.value())
+        if not self.file_path or not sheet:
+            return
+        if not force and sheet == self.sheet and target_header == self.header_row:
+            return
+        self._set_busy(f"正在读取 {sheet}（表头第 {target_header} 行）…")
+        worker = CallableWorker(
+            lambda fp, sh, hr: (sh, hr, core.read_sheet(fp, sh, header_row=hr)),
+            self.file_path,
+            sheet,
+            target_header,
+        )
         worker.signals.finished.connect(self._sheet_loaded)
         worker.signals.failed.connect(self._load_failed)
         self.active_worker = worker
         self.thread_pool.start(worker)
 
     def _sheet_loaded(self, payload):
-        sheet, df = payload
-        self._apply_loaded_sheet(sheet, df)
-        self._set_idle(f"数据已加载 · {len(df):,} 行 / {len(df.columns)} 列")
+        sheet, header_row, df = payload
+        self._apply_loaded_sheet(sheet, df, header_row=header_row)
+        self._set_idle(self.status_label.text())
 
     def _load_failed(self, error: str):
         self._set_idle("读取数据失败")
         QMessageBox.critical(self, "读取失败", error)
 
-    def load_sheet(self, sheet):
+    def load_sheet(self, sheet, header_row: int | None = None):
         """同步加载工作表（保留用于脚本与单元测试直接调用）。"""
         if not self.file_path or not sheet:
             return
+        target_header = int(header_row if header_row is not None else self.header_row_spin.value())
         try:
-            df = core.read_sheet(self.file_path, sheet)
+            df = core.read_sheet(self.file_path, sheet, header_row=target_header)
         except core.AnalysisError as exc:
             QMessageBox.critical(self, "读取失败", str(exc))
             return
-        self._apply_loaded_sheet(sheet, df)
+        self._apply_loaded_sheet(sheet, df, header_row=target_header)
 
-    def _apply_loaded_sheet(self, sheet: str, df: pd.DataFrame):
-        if self.sheet is not None and self.sheet != sheet:
+    def _apply_loaded_sheet(self, sheet: str, df: pd.DataFrame, header_row: int = 1):
+        changed = (self.sheet is not None and self.sheet != sheet) or (self.df is not None and self.header_row != header_row)
+        if changed:
             self.row_filters = []
             self._clear_current_result()
+            self.explore_target_combo.blockSignals(True)
+            self.explore_target_combo.clear()
+            self.explore_target_combo.blockSignals(False)
+            self.explore_factors_list.blockSignals(True)
+            self.explore_factors_list.clear()
+            self.explore_factors_list.blockSignals(False)
+            self.explore_group_combo.blockSignals(True)
+            self.explore_group_combo.clear()
+            self.explore_group_combo.blockSignals(False)
             self._update_stepper(1)
         self.sheet = sheet
+        self.header_row = int(header_row)
+        self.header_row_spin.blockSignals(True)
+        self.header_row_spin.setValue(self.header_row)
+        self.header_row_spin.blockSignals(False)
+        self.header_row_spin.setEnabled(True)
         self.df = df
         self.scope_df = core.apply_row_filters(df, self.row_filters)
         self.scope_button.setEnabled(True)
@@ -919,8 +965,18 @@ class QtWorkbench(QMainWindow):
         self.method_changed(self.method_combo.currentText())
         self._configuration_changed()
         self._update_stepper(max(self.current_step, 2))
-        self.side_scope_label.setText(f"{len(df):,} 行 · {len(df.columns)} 列")
-        self.status_label.setText(f"数据已加载 · {len(df):,} 行 / {len(df.columns)} 列")
+        self.side_scope_label.setText(f"{len(df):,} 行 · {len(df.columns)} 列（表头第 {self.header_row} 行）")
+        suggested = core.suggest_header_row(df, current_header_row=self.header_row)
+        if suggested is not None:
+            self.status_label.setText(
+                f"提示：第 {self.header_row} 行可能是大标题，可将「表头行」调为第 {suggested} 行"
+            )
+            self.preview_label.setText(
+                self.preview_label.text()
+                + f"　|　提示：检测到大量 Unnamed 列，建议将表头行改为第 {suggested} 行"
+            )
+        else:
+            self.status_label.setText(f"数据已加载 · {len(df):,} 行 / {len(df.columns)} 列")
 
     def update_scope_view(self):
         if self.scope_df is None:
@@ -1510,6 +1566,7 @@ class QtWorkbench(QMainWindow):
             "params": params,
             "row_filters": list(self.row_filters),
             "dataframe": self.df,
+            "header_row": self.header_row,
         })
         worker.signals.finished.connect(self.analysis_finished)
         worker.signals.failed.connect(self.analysis_failed)
@@ -1763,6 +1820,7 @@ class QtWorkbench(QMainWindow):
         self.browse_button.setEnabled(False)
         self.choose_output_button.setEnabled(False)
         self.sheet_combo.setEnabled(False)
+        self.header_row_spin.setEnabled(False)
         self.scope_button.setEnabled(False)
         self.doe_analysis_button.setEnabled(False)
         self.history_button.setEnabled(False)
@@ -1784,6 +1842,7 @@ class QtWorkbench(QMainWindow):
         self.browse_button.setEnabled(True)
         self.choose_output_button.setEnabled(True)
         self.sheet_combo.setEnabled(self.sheet_combo.count() > 0)
+        self.header_row_spin.setEnabled(self.df is not None)
         self.scope_button.setEnabled(self.df is not None)
         self.doe_analysis_button.setEnabled(self.df is not None)
         self.history_button.setEnabled(True)
