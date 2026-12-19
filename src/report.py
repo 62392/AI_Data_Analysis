@@ -195,3 +195,47 @@ def write_text(path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
+
+
+def load_run_result(run_dir: str | Path) -> dict:
+    """读取报告目录中的 result.json，并补齐 run_dir 字段。"""
+    path = Path(run_dir).expanduser().resolve()
+    result_file = path / "result.json"
+    if not result_file.is_file():
+        raise FileNotFoundError(f"目录中没有 result.json：{path}")
+    data = json.loads(result_file.read_text(encoding="utf-8"))
+    data["run_dir"] = str(path)
+    return data
+
+
+def list_recent_runs(root=None, limit: int = 20) -> list[dict]:
+    """按修改时间倒序列出最近的分析 / DOE 报告目录摘要。"""
+    base = Path(root) if root else REPORTS_DIR
+    limit = max(1, min(int(limit), 100))
+    runs: list[dict] = []
+    if not base.exists():
+        return runs
+    candidates = sorted(
+        (path for path in base.iterdir() if path.is_dir()),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    for path in candidates[:limit]:
+        info: dict = {"run_dir": str(path), "name": path.name}
+        result_file = path / "result.json"
+        if result_file.is_file():
+            try:
+                data = json.loads(result_file.read_text(encoding="utf-8"))
+                info.update(
+                    {
+                        "method": data.get("method"),
+                        "finished_at": data.get("finished_at") or data.get("started_at"),
+                        "conclusion": data.get("conclusion"),
+                        "file": (data.get("input") or {}).get("file"),
+                        "n": (data.get("input") or {}).get("n"),
+                    }
+                )
+            except Exception:  # noqa: BLE001 - 损坏的结果文件跳过即可
+                pass
+        runs.append(info)
+    return runs

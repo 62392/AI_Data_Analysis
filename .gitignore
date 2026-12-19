@@ -6,9 +6,11 @@ __pycache__/
 # 运行产物
 logs/
 output/
+deliverables/
 reports/*
 !reports/.gitkeep
 
-# 临时文件
+# 临时文件与本地密钥
 *.tmp
 ~$*
+.env

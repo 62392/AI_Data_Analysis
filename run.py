@@ -35,7 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="AI 数据分析工作台命令行工具（Minitab + Python）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--file", help="Excel 文件路径（.xlsx/.xlsm）")
+    parser.add_argument("--file", help="数据文件路径（.xlsx/.xlsm/.csv）")
     parser.add_argument("--sheet", help="工作表名称（默认第一个）")
     parser.add_argument(
         "--column",

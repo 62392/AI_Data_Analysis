@@ -21,6 +21,8 @@ except ImportError:  # optional prototype dependency
 
 import pandas as pd
 
+from src import analysis_core as core
+
 
 @unittest.skipIf(QApplication is None, "PySide6 optional dependency is not installed")
 class TestQtWorkbench(unittest.TestCase):
@@ -194,6 +196,78 @@ class TestQtWorkbench(unittest.TestCase):
             rendered_html = window.result_view.toHtml()
             self.assertIn("详细表", rendered_html)
             self.assertIn("<img", rendered_html)
+        window.close()
+
+    def test_structured_param_inputs_and_typed_column_selectors(self):
+        window = QtWorkbench()
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "sample.csv"
+            pd.DataFrame(
+                {"group": ["A", "A", "B", "B"], "value": [10.1, 10.4, 15.2, 15.8]}
+            ).to_csv(csv_path, index=False, encoding="utf-8-sig")
+
+            # 验证 _file_loaded（异步加载回调路径）与 CSV 支持
+            sheets = core.list_sheets(csv_path)
+            self.assertEqual(sheets, ["CSV"])
+            window._file_loaded((str(csv_path), sheets, core.read_sheet(csv_path, sheets[0])))
+
+            # ANOVA 自动按 numeric / category 匹配默认列，并显示类型标签
+            window.method_combo.setCurrentText("单因素方差分析")
+            self.assertEqual(window.column_selectors[0].currentData(), 1)  # value (numeric)
+            self.assertEqual(window.column_selectors[1].currentData(), 0)  # group (category)
+            self.assertIn("数值", window.column_selectors[0].currentText())
+            self.assertIn("分类", window.column_selectors[1].currentText())
+
+            # 过程能力分析生成结构化参数表单并实时校验
+            window.method_combo.setCurrentText("过程能力分析")
+            self.assertEqual(set(window.param_inputs), {"lsl", "usl", "target", "subgroup"})
+            lsl_field = window.param_inputs["lsl"][0]
+            lsl_field.setText("abc")
+            self.assertFalse(window.run_button.isEnabled())
+            self.assertIn("数字", window.validation_label.text())
+            lsl_field.setText("9.5")
+            self.assertTrue(window.run_button.isEnabled())
+        window.close()
+
+    def test_history_dialog_and_load_historical_result(self):
+        import json
+        from src import report as report_module
+        from workbench_qt import HistoryDialog
+
+        window = QtWorkbench()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "reports"
+            run_dir = root / "20261219_215500"
+            run_dir.mkdir(parents=True)
+            payload = {
+                "method": "相关性分析",
+                "input": {"file": "demo.csv", "sheet": "CSV", "columns": ["X", "Y"], "n": 10},
+                "duration_sec": 0.05,
+                "metrics": {"Pearson 相关系数 r": 0.98},
+                "conclusion": "历史结论文本",
+                "interpretation": {"provider": "rules", "summary": "历史解读", "highlights": [], "advice": []},
+                "charts": [],
+                "tables": [],
+                "finished_at": "2026-12-19T21:55:00",
+            }
+            (run_dir / "result.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+            runs = report_module.list_recent_runs(root=root, limit=10)
+            self.assertEqual(len(runs), 1)
+            self.assertEqual(runs[0]["method"], "相关性分析")
+
+            dialog = HistoryDialog(runs, window)
+            self.assertEqual(dialog.list_widget.count(), 1)
+            dialog.accept()
+            self.assertEqual(dialog.selected_run_dir, str(run_dir))
+
+            window.load_historical_result(dialog.selected_run_dir)
+            self.assertEqual(window.last_result_kind, "history")
+            self.assertTrue(window.open_report_button.isEnabled())
+            self.assertTrue(window.export_button.isEnabled())
+            self.assertIn("历史结论文本", window.result_view.toPlainText())
+            self.assertEqual(window.step_progress.value(), 4)
+            dialog.close()
         window.close()
 
 

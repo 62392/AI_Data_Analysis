@@ -23,6 +23,7 @@ from config.settings import (
     LLM_ENABLED,
     LLM_MODEL,
     LLM_TIMEOUT,
+    get_llm_config,
 )
 
 log = logging.getLogger(__name__)
@@ -328,6 +329,11 @@ def _anova_rule(result, metrics):
     f_value = _num(metrics, "F 值")
     p_value = _num(metrics, "P 值")
     eta2 = _num(metrics, "效应量 η²")
+    levene_p = _num(metrics, "Levene 方差齐性 P 值")
+    tukey_pairs = metrics.get("Tukey HSD 显著组对") or []
+    if isinstance(tukey_pairs, str):
+        tukey_pairs = [tukey_pairs]
+    tukey_pairs = [item for item in tukey_pairs if item and item != "无"]
     groups = metrics.get("分组统计")
     rejected = "拒绝原假设" in result.get("conclusion", "") and "不能拒绝" not in result.get(
         "conclusion", ""
@@ -343,10 +349,80 @@ def _anova_rule(result, metrics):
     if eta2 is not None:
         level = "很小" if eta2 < 0.01 else ("小" if eta2 < 0.06 else ("中等" if eta2 < 0.14 else "大"))
         highlights.append(f"效应量 η² = {_fmt(eta2)}（{level}效应）")
+    if levene_p is not None:
+        highlights.append(
+            f"Levene 方差齐性检验 P = {_fmt(levene_p)}（{'方差可能不齐' if levene_p <= alpha else '未见显著方差不齐'}）"
+        )
+    if tukey_pairs:
+        highlights.append(f"Tukey HSD 显著差异组对：{'、'.join(tukey_pairs)}")
+
+    advice = []
+    if rejected and tukey_pairs:
+        advice.append("结合 Tukey HSD 事后多重比较表与置信区间，聚焦差异显著且具有业务意义的组对。")
+    elif rejected:
+        advice.append("若组间差异显著，建议做事后多重比较（如 Tukey HSD）确定具体哪些组不同。")
+    if levene_p is not None and levene_p <= alpha:
+        advice.append("Levene 检验提示各组方差可能不齐，建议结合 Kruskal-Wallis 非参数检验复核结论。")
+    else:
+        advice.append("检查方差齐性（Levene 检验）和残差诊断；方差不齐或非正态时可用 Kruskal-Wallis 检验。")
+    advice.append("不显著不等于没有差异，可能受样本量/检验功效限制。")
+    return {"summary": summary, "highlights": highlights, "advice": advice}
+
+
+def _mann_whitney_rule(result, metrics):
+    alpha = float(result.get("alpha") or 0.05)
+    u_stat = _num(metrics, "U 统计量")
+    p_value = _num(metrics, "P 值")
+    effect_r = _num(metrics, "效应量（秩双列相关 r）")
+    med_diff = _num(metrics, "中位数差")
+    columns = result.get("input", {}).get("columns") or ["组 A", "组 B"]
+    name_a, name_b = (columns + ["组 A", "组 B"])[:2]
+    rejected = "拒绝原假设" in result.get("conclusion", "") and "不能拒绝" not in result.get(
+        "conclusion", ""
+    )
+
+    summary = (
+        f"{name_a} 与 {name_b} 的 Mann-Whitney U 检验：U = {_fmt(u_stat)}，P = {_fmt(p_value)}，"
+        f"在 α = {alpha} 下{'分布位置存在显著差异' if rejected else '未发现显著差异'}。"
+    )
+    highlights = [f"U = {_fmt(u_stat)}，P = {_fmt(p_value)}"]
+    if med_diff is not None:
+        highlights.append(f"中位数差（{name_a} - {name_b}）= {_fmt(med_diff)}")
+    if effect_r is not None:
+        abs_r = abs(effect_r)
+        level = "小" if abs_r < 0.3 else ("中等" if abs_r < 0.5 else "大")
+        highlights.append(f"秩双列相关 r = {_fmt(effect_r)}（{level}效应）")
     advice = [
-        "若组间差异显著，建议做事后多重比较（如 Tukey HSD）确定具体哪些组不同。",
-        "检查方差齐性（Levene 检验）和残差诊断；方差不齐时可用 Welch ANOVA。",
-        "不显著不等于没有差异，可能受样本量/检验功效限制。",
+        "Mann-Whitney U 检验不依赖正态性假设，适合偏态数据或存在离群点的两组比较。",
+        "结合箱线图检查两组分布形状是否相近；若形状差异很大，P 值反映的是整体随机占优而非单纯中位数差。",
+    ]
+    return {"summary": summary, "highlights": highlights, "advice": advice}
+
+
+def _kruskal_rule(result, metrics):
+    alpha = float(result.get("alpha") or 0.05)
+    h_stat = _num(metrics, "H 统计量")
+    p_value = _num(metrics, "P 值")
+    eps2 = _num(metrics, "效应量 ε²")
+    groups = metrics.get("分组统计")
+    rejected = "拒绝原假设" in result.get("conclusion", "") and "不能拒绝" not in result.get(
+        "conclusion", ""
+    )
+
+    summary = (
+        f"{int(metrics.get('分组数', 0))} 组 Kruskal-Wallis 非参数比较：H = {_fmt(h_stat)}，"
+        f"P = {_fmt(p_value)}，ε² = {_fmt(eps2)}，在 α = {alpha} 下"
+        f"{'组间分布差异显著' if rejected else '未发现显著组间差异'}。"
+    )
+    highlights = [f"H = {_fmt(h_stat)}，P = {_fmt(p_value)}"]
+    if groups:
+        highlights.append(f"各组中位数：{groups}")
+    if eps2 is not None:
+        level = "很小" if eps2 < 0.01 else ("小" if eps2 < 0.06 else ("中等" if eps2 < 0.14 else "大"))
+        highlights.append(f"效应量 ε² = {_fmt(eps2)}（{level}效应）")
+    advice = [
+        "Kruskal-Wallis 是单因素方差分析的非参数替代方法，对偏态和异常值更稳健。",
+        "若整体差异显著，可对关键组对做 Mann-Whitney U 两两比较并结合 Bonferroni 校正控制多重比较误差。",
     ]
     return {"summary": summary, "highlights": highlights, "advice": advice}
 
@@ -579,6 +655,8 @@ _RULES = {
     "双样本 t 检验": _two_sample_t_rule,
     "配对 t 检验": _paired_t_rule,
     "单因素方差分析": _anova_rule,
+    "Mann-Whitney U 检验": _mann_whitney_rule,
+    "Kruskal-Wallis 检验": _kruskal_rule,
     "过程能力分析": _capability_rule,
     "控制图（Xbar-R）": _control_chart_rule,
     "控制图（I-MR）": _control_chart_rule,
@@ -601,14 +679,27 @@ def _rule_interpretation(result: dict) -> dict:
 # ---------------------------------------------------------------------------
 # 可选 LLM 增强
 # ---------------------------------------------------------------------------
+def _effective_llm_config() -> dict:
+    """合并模块级配置（兼容测试 mock）与当前环境变量。"""
+    dynamic = get_llm_config()
+    return {
+        "enabled": bool(LLM_ENABLED) or dynamic["enabled"],
+        "api_key": LLM_API_KEY or dynamic["api_key"],
+        "base_url": (LLM_BASE_URL or dynamic["base_url"]).rstrip("/"),
+        "model": LLM_MODEL or dynamic["model"],
+        "timeout": float(LLM_TIMEOUT or dynamic["timeout"]),
+    }
+
+
 def _should_use_llm(use_llm) -> bool:
     if use_llm is False:
         return False
-    if not LLM_API_KEY:
+    cfg = _effective_llm_config()
+    if not cfg["api_key"]:
         return False
     if use_llm is True:
         return True
-    return bool(LLM_ENABLED)
+    return bool(cfg["enabled"])
 
 
 def build_llm_prompt(result: dict) -> list[dict]:
@@ -620,6 +711,9 @@ def build_llm_prompt(result: dict) -> list[dict]:
         "统计结果": result.get("metrics"),
         "系统结论": result.get("conclusion"),
     }
+    tables = result.get("tables")
+    if tables:
+        payload["详细结果表"] = tables
     system = (
         "你是资深质量统计与六西格玛顾问。请基于给定的统计结果写中文解读：\n"
         "1) 一段总体结论；\n"
@@ -635,21 +729,22 @@ def build_llm_prompt(result: dict) -> list[dict]:
 
 
 def _llm_interpretation(result: dict) -> str:
+    cfg = _effective_llm_config()
     body = {
-        "model": LLM_MODEL,
+        "model": cfg["model"],
         "messages": build_llm_prompt(result),
         "temperature": 0.3,
     }
     req = request.Request(
-        f"{LLM_BASE_URL}/chat/completions",
+        f"{cfg['base_url']}/chat/completions",
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {LLM_API_KEY}",
+            "Authorization": f"Bearer {cfg['api_key']}",
         },
         method="POST",
     )
-    with request.urlopen(req, timeout=LLM_TIMEOUT) as response:  # noqa: S310 - 用户自行配置的接口
+    with request.urlopen(req, timeout=cfg["timeout"]) as response:  # noqa: S310 - 用户自行配置的接口
         payload = json.loads(response.read().decode("utf-8"))
     content = payload["choices"][0]["message"]["content"]
     return str(content).strip()

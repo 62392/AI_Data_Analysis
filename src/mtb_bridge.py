@@ -15,13 +15,14 @@
 from __future__ import annotations
 
 import logging
-import tempfile
-from pathlib import Path
 import os
 import re
 import subprocess
+import tempfile
+import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
 import pythoncom
@@ -55,6 +56,10 @@ P_VALUE_RE = re.compile(
 
 # SET 命令内嵌写入的行数阈值，超过时改由 READ 从临时文件导入
 MAX_SET_ROWS = 200_000
+
+# 串行化本进程内的 Minitab COM 会话，避免 MCP / 多线程并发调用时发生
+# Dispatch 竞争或 spawned PID 误判。
+_MINITAB_LOCK = threading.Lock()
 
 
 def list_minitab_pids() -> set[int]:
@@ -243,33 +248,46 @@ class MinitabBridge:
     ):
         self._closed = False
         self._com_initialized = False
-        self._initial_pids = list_minitab_pids()
-        self.cleanup_stale_auto_saves()
-        # COM 是按线程初始化的。CLI 的主线程通常已由 win32com 自动初始化，
-        # 但 MCP server 等场景会在 worker 线程里调用，必须显式 CoInitialize，
-        # 否则 Dispatch 会报"尚未调用 CoInitialize"。
+        self._lock_held = False
+        _MINITAB_LOCK.acquire()
+        self._lock_held = True
         try:
-            pythoncom.CoInitialize()
-            self._com_initialized = True
-        except Exception as exc:  # noqa: BLE001 - 已初始化（模式不同）时继续尝试
-            log.debug("当前线程 COM 初始化被跳过：%s", exc)
-        try:
-            self.app = win32com.client.Dispatch(prog_id)
-            self.app.UserInterface.Visible = bool(visible)
-            self.project = self.app.ActiveProject
-        except Exception as exc:  # noqa: BLE001 - 统一转成项目内异常
-            self._release_com()
-            raise BridgeError(
-                f"无法启动 Minitab（ProgID={prog_id}）：{type(exc).__name__}: {exc}"
-            ) from exc
+            self._initial_pids = list_minitab_pids()
+            self.cleanup_stale_auto_saves()
+            # COM 是按线程初始化的。CLI 的主线程通常已由 win32com 自动初始化，
+            # 但 MCP server 等场景会在 worker 线程里调用，必须显式 CoInitialize，
+            # 否则 Dispatch 会报"尚未调用 CoInitialize"。
+            try:
+                pythoncom.CoInitialize()
+                self._com_initialized = True
+            except Exception as exc:  # noqa: BLE001 - 已初始化（模式不同）时继续尝试
+                log.debug("当前线程 COM 初始化被跳过：%s", exc)
+            try:
+                self.app = win32com.client.Dispatch(prog_id)
+                self.app.UserInterface.Visible = bool(visible)
+                self.project = self.app.ActiveProject
+            except Exception as exc:  # noqa: BLE001 - 统一转成项目内异常
+                raise BridgeError(
+                    f"无法启动 Minitab（ProgID={prog_id}）：{type(exc).__name__}: {exc}"
+                ) from exc
 
-        self._spawned_pids = self._detect_spawned_pids()
-        self.version = getattr(self.app, "Version", "未知")
-        log.info(
-            "已连接 Minitab %s（本进程启动的进程：%s）",
-            self.version,
-            sorted(self._spawned_pids) or "无（复用已有实例）",
-        )
+            self._spawned_pids = self._detect_spawned_pids()
+            self.version = getattr(self.app, "Version", "未知")
+            log.info(
+                "已连接 Minitab %s（本进程启动的进程：%s）",
+                self.version,
+                sorted(self._spawned_pids) or "无（复用已有实例）",
+            )
+        except Exception:
+            self._release_com()
+            self._release_lock()
+            raise
+
+    def __enter__(self) -> MinitabBridge:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.shutdown()
 
     def _detect_spawned_pids(self, timeout: float = 3.0) -> set[int]:
         """Dispatch 后可能有约 1-3 秒延迟才出现新进程，轮询确认。"""
@@ -661,6 +679,16 @@ class MinitabBridge:
         except Exception as exc:  # noqa: BLE001
             log.debug("CoUninitialize 失败：%s", exc)
 
+    def _release_lock(self) -> None:
+        """释放 Minitab COM 会话互斥锁（幂等）。"""
+        if not self._lock_held:
+            return
+        self._lock_held = False
+        try:
+            _MINITAB_LOCK.release()
+        except RuntimeError:
+            pass
+
     def shutdown(self) -> None:
         """干净地结束本次分析启动的 Minitab 实例。
 
@@ -696,3 +724,4 @@ class MinitabBridge:
                 log.warning("请求 Minitab 退出失败：%s", exc)
         finally:
             self._release_com()
+            self._release_lock()

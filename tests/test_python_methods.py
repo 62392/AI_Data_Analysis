@@ -22,7 +22,9 @@ from src import analysis_core as core  # noqa: E402
 from src.methods import (  # noqa: E402
     run_anova,
     run_correlation,
+    run_kruskal_wallis,
     run_linear_regression,
+    run_mann_whitney,
     run_one_sample_t,
     run_paired_t,
     run_two_sample_t,
@@ -206,6 +208,11 @@ class TestAnova(unittest.TestCase):
         self.assertEqual(metrics["总样本量 N"], 60)
         self.assertLess(metrics["P 值"], 0.05)
         self.assertGreater(metrics["效应量 η²"], 0.3)
+        self.assertIn("Levene 方差齐性 P 值", metrics)
+        self.assertIn("Tukey HSD 显著组对", metrics)
+        self.assertTrue(result["tables"])
+        self.assertIn("Tukey HSD", result["tables"][0]["title"])
+        self.assertEqual(len(result["tables"][0]["rows"]), 3)
         self.assertIn("拒绝原假设", result["conclusion"])
 
     def test_single_group_rejected(self):
@@ -214,6 +221,53 @@ class TestAnova(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError):
                 run_anova(None, {"响应": response, "分组": factor}, make_ctx(tmp))
+
+
+class TestNonparametricMethods(unittest.TestCase):
+    def test_mann_whitney_detects_shift_and_charts(self):
+        rng = np.random.default_rng(21)
+        a = rng.exponential(scale=1.0, size=25)
+        b = rng.exponential(scale=1.0, size=25) + 3.0
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_mann_whitney(
+                None, {"组A": a, "组B": b}, make_ctx(tmp, make_charts=True)
+            )
+            self.assertTrue(Path(result["charts"][0]).exists())
+        self.assertLess(result["metrics"]["P 值"], 0.05)
+        self.assertIn("拒绝原假设", result["conclusion"])
+        self.assertLess(result["metrics"]["效应量（秩双列相关 r）"], 0)
+
+    def test_mann_whitney_too_few_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                run_mann_whitney(
+                    None, {"A": np.array([1.0, 2.0]), "B": np.array([3.0, 4.0])}, make_ctx(tmp)
+                )
+
+    def test_kruskal_wallis_detects_difference_and_charts(self):
+        rng = np.random.default_rng(31)
+        response = np.concatenate(
+            [rng.exponential(1.0, 15), rng.exponential(1.0, 15) + 3.0, rng.exponential(1.0, 15) + 6.0]
+        )
+        factor = np.array(["低"] * 15 + ["中"] * 15 + ["高"] * 15, dtype=object)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_kruskal_wallis(
+                None, {"响应": response, "分组": factor}, make_ctx(tmp, make_charts=True)
+            )
+            self.assertTrue(Path(result["charts"][0]).exists())
+        self.assertEqual(result["metrics"]["分组数"], 3)
+        self.assertLess(result["metrics"]["P 值"], 0.05)
+        self.assertGreater(result["metrics"]["效应量 ε²"], 0.3)
+        self.assertIn("拒绝原假设", result["conclusion"])
+
+    def test_kruskal_wallis_single_group_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                run_kruskal_wallis(
+                    None,
+                    {"响应": np.arange(8, dtype=float), "分组": np.array(["A"] * 8, dtype=object)},
+                    make_ctx(tmp),
+                )
 
 
 class TestCoreExcelIntegration(unittest.TestCase):
@@ -352,6 +406,26 @@ class TestCoreExcelIntegration(unittest.TestCase):
             )
             self.assertEqual(result["input"]["n"], 4)
             self.assertAlmostEqual(result["metrics"]["Pearson 相关系数 r"], 1.0)
+
+    def test_csv_utf8_and_gbk_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            df = pd.DataFrame({"温度": [10, 20, 30, 40, 50], "强度": [12.1, 21.8, 32.0, 41.9, 52.2]})
+            for name, encoding in (("utf8.csv", "utf-8-sig"), ("gbk.csv", "gbk")):
+                csv_file = tmp_path / name
+                df.to_csv(csv_file, index=False, encoding=encoding)
+                self.assertEqual(core.list_sheets(csv_file), ["CSV"])
+                result = core.run_analysis(
+                    file=csv_file,
+                    sheet="CSV",
+                    columns=["温度", "强度"],
+                    method="相关性分析",
+                    out_root=tmp_path / "reports",
+                    make_charts=False,
+                    interpret=False,
+                )
+                self.assertEqual(result["input"]["n"], 5)
+                self.assertGreater(result["metrics"]["Pearson 相关系数 r"], 0.99)
 
 
 if __name__ == "__main__":

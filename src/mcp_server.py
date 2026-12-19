@@ -24,6 +24,7 @@ from mcp.server.mcpserver import MCPServer
 from config.settings import BASE_DIR, REPORTS_DIR
 from . import analysis_core as core
 from . import doe
+from . import report as report_module
 from .common import setup_logging
 from .export import export_report as _export_report
 
@@ -392,29 +393,7 @@ def list_recent_runs(limit: int = 10) -> str:
     """列出最近报告。"""
     try:
         limit = max(1, min(int(limit), 50))
-        runs: list[dict] = []
-        if REPORTS_DIR.exists():
-            candidates = sorted(
-                (path for path in REPORTS_DIR.iterdir() if path.is_dir()),
-                key=lambda path: path.stat().st_mtime,
-                reverse=True,
-            )
-            for path in candidates[:limit]:
-                info: dict[str, Any] = {"run_dir": str(path), "name": path.name}
-                result_file = path / "result.json"
-                if result_file.exists():
-                    try:
-                        data = json.loads(result_file.read_text(encoding="utf-8"))
-                        info.update(
-                            {
-                                "method": data.get("method"),
-                                "finished_at": data.get("finished_at"),
-                                "conclusion": data.get("conclusion"),
-                            }
-                        )
-                    except Exception:  # noqa: BLE001 - 损坏的结果文件跳过即可
-                        pass
-                runs.append(info)
+        runs = report_module.list_recent_runs(REPORTS_DIR, limit=limit)
         return _ok(limit=limit, runs=runs)
     except Exception as exc:  # noqa: BLE001
         return _error(exc)

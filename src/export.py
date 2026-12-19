@@ -50,6 +50,8 @@ _CHART_LABELS = {
     "two_sample_t": "双样本 t 检验图",
     "paired_t": "配对 t 检验图",
     "anova": "方差分析图",
+    "mann_whitney": "Mann-Whitney U 检验图",
+    "kruskal_wallis": "Kruskal-Wallis 检验图",
     "gage_rr": "Gage R&R 图",
     "doe_pareto": "DOE 效应 Pareto 图",
     "doe_main_effects": "DOE 主效应图",

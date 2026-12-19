@@ -452,6 +452,85 @@ def anova_figure(groups: dict, meta: dict, out_path) -> str:
     return _save(fig, out_path)
 
 
+def mann_whitney_figure(a, b, meta: dict, out_path) -> str:
+    """Mann-Whitney U 检验：两组箱线图 + 散点 + 中位数标记。"""
+    a = _values_array(a)
+    b = _values_array(b)
+    name_a = meta.get("name_a", "组 A")
+    name_b = meta.get("name_b", "组 B")
+
+    fig, ax = plt.subplots(figsize=(7.4, 4.8))
+    ax.boxplot(
+        [a, b],
+        tick_labels=[name_a, name_b],
+        widths=0.45,
+        patch_artist=True,
+        boxprops=dict(facecolor=COLOR_FILL),
+        medianprops=dict(color=COLOR_ACCENT, linewidth=1.6),
+    )
+    rng = np.random.default_rng(17)
+    for position, data in ((1, a), (2, b)):
+        idx = _subsample_indices(data.size, max_points=2000)
+        sample = data[idx]
+        jitter = rng.uniform(-0.12, 0.12, size=sample.size)
+        ax.scatter(position + jitter, sample, s=20, color=COLOR_MAIN, alpha=0.75, zorder=3)
+
+    lines = [
+        f"n = {meta.get('n_a', a.size)} / {meta.get('n_b', b.size)}",
+        f"中位数 = {meta.get('median_a', float(np.median(a))):.6g} / {meta.get('median_b', float(np.median(b))):.6g}",
+        f"U = {meta.get('u', 0):.4g}，P = {_fmt_p(meta.get('p'))}",
+        f"秩双列相关 r = {meta.get('effect_r', 0):.4f}",
+    ]
+    ax.text(
+        0.02, 0.97, "\n".join(lines), transform=ax.transAxes, va="top", fontsize=9,
+        bbox=dict(boxstyle="round,pad=0.4", facecolor="white", edgecolor="#cccccc"),
+    )
+    ax.set_title(
+        f"Mann-Whitney U 检验 · {name_a} vs {name_b}（α={meta.get('alpha', 0.05)}）",
+        fontsize=12,
+    )
+    ax.set_ylabel("数值")
+    return _save(fig, out_path)
+
+
+def kruskal_figure(groups: dict, meta: dict, out_path) -> str:
+    """Kruskal-Wallis 检验：各组箱线图 + 散点（突出中位数与分布差异）。"""
+    names = list(groups.keys())
+    arrays = [_values_array(groups[name]) for name in names]
+
+    fig, ax = plt.subplots(figsize=(max(7.0, 1.4 * len(names) + 3.0), 4.8))
+    ax.boxplot(
+        arrays,
+        tick_labels=names,
+        widths=0.5,
+        patch_artist=True,
+        boxprops=dict(facecolor=COLOR_FILL),
+        medianprops=dict(color=COLOR_ACCENT, linewidth=1.6),
+    )
+    rng = np.random.default_rng(19)
+    for position, data in enumerate(arrays, start=1):
+        idx = _subsample_indices(data.size, max_points=2000)
+        sample = data[idx]
+        jitter = rng.uniform(-0.13, 0.13, size=sample.size)
+        ax.scatter(position + jitter, sample, s=20, color=COLOR_MAIN, alpha=0.75, zorder=3)
+
+    lines = [
+        f"组数 = {len(names)}，总 n = {meta.get('n_total', sum(a.size for a in arrays))}",
+        f"H = {meta.get('h', 0):.4f}（df={meta.get('df', len(names) - 1)}），P = {_fmt_p(meta.get('p'))}",
+        f"效应量 ε² = {meta.get('epsilon2', 0):.4f}",
+    ]
+    ax.text(
+        0.02, 0.97, "\n".join(lines), transform=ax.transAxes, va="top", fontsize=9,
+        bbox=dict(boxstyle="round,pad=0.4", facecolor="white", edgecolor="#cccccc"),
+    )
+    ax.set_title(
+        f"Kruskal-Wallis 检验 · {meta.get('response_name', 'Y')} ~ {meta.get('factor_name', '分组')}",
+        fontsize=12,
+    )
+    ax.set_ylabel(meta.get("response_name", "数值"))
+    return _save(fig, out_path)
+
+
 def capability_figure(values, meta: dict, out_path) -> str:
     """过程能力图：直方图 + 规格限 + 组内/整体正态曲线 + 能力指数条形图。"""
     x = _values_array(values)

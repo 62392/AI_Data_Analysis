@@ -200,6 +200,27 @@ class TestRuleInterpretation(unittest.TestCase):
         self.assertIn("大效应", " ".join(interpretation["highlights"]))
         self.assertIn("Tukey", " ".join(interpretation["advice"]))
 
+    def test_nonparametric_rules(self):
+        mw = make_result(
+            "Mann-Whitney U 检验",
+            {"U 统计量": 120.0, "P 值": 0.002, "中位数差": -2.5, "效应量（秩双列相关 r）": -0.62},
+            columns=["A", "B"],
+            conclusion="P 值 0.002 ≤ α=0.05，拒绝原假设。",
+        )
+        mw_interp = build_interpretation(mw, use_llm=False)
+        self.assertIn("显著差异", mw_interp["summary"])
+        self.assertIn("大效应", " ".join(mw_interp["highlights"]))
+
+        kw = make_result(
+            "Kruskal-Wallis 检验",
+            {"分组数": 3, "H 统计量": 22.5, "P 值": 1e-5, "效应量 ε²": 0.52},
+            columns=["响应", "分组"],
+            conclusion="P 值 <0.001，拒绝原假设。",
+        )
+        kw_interp = build_interpretation(kw, use_llm=False)
+        self.assertIn("分布差异显著", kw_interp["summary"])
+        self.assertIn("大效应", " ".join(kw_interp["highlights"]))
+
     def test_capability(self):
         result = make_result(
             "过程能力分析",
@@ -315,6 +336,13 @@ class TestLlmHelpers(unittest.TestCase):
         self.assertIn("过程能力分析", messages[1]["content"])
         self.assertIn("Cpk", messages[1]["content"])
 
+    def test_prompt_includes_tables_when_present(self):
+        result = make_result("DOE 试验分析", {"R²": 0.96})
+        result["tables"] = [{"title": "效应与系数", "columns": ["项", "效应"], "rows": [["A", 4.2]]}]
+        messages = build_llm_prompt(result)
+        self.assertIn("详细结果表", messages[1]["content"])
+        self.assertIn("效应与系数", messages[1]["content"])
+
     def test_llm_disabled_without_key(self):
         result = make_result("描述性统计", {"N": 10, "Mean": 1.0})
         self.assertEqual(build_interpretation(result, use_llm=False)["provider"], "rules")
@@ -375,6 +403,20 @@ class TestLlmPath(unittest.TestCase):
         self.assertEqual(interpretation["provider"], "rules")
         self.assertIsNone(interpretation["llm_text"])
         self.assertTrue(interpretation["summary"])
+
+    def test_dynamic_env_enables_llm_without_reimport(self):
+        result = make_result("描述性统计", {"N": 10, "Mean": 1.0})
+        fake_payload = {"choices": [{"message": {"content": "动态配置 LLM 解读"}}]}
+        env = {"WORKBENCH_LLM_ENABLED": "1", "WORKBENCH_LLM_API_KEY": "dyn-key"}
+        with mock.patch.dict("os.environ", env, clear=False), mock.patch(
+            "src.interpret.LLM_ENABLED", False
+        ), mock.patch("src.interpret.LLM_API_KEY", ""), mock.patch(
+            "src.interpret.request.urlopen",
+            return_value=self.FakeResponse(fake_payload),
+        ):
+            interpretation = build_interpretation(result)
+        self.assertEqual(interpretation["provider"], "llm")
+        self.assertEqual(interpretation["llm_text"], "动态配置 LLM 解读")
 
 
 class TestReportAndCoreIntegration(unittest.TestCase):

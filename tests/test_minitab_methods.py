@@ -219,5 +219,36 @@ class TestImrRunner(unittest.TestCase):
         self.assertIn("I-MR", result["conclusion"])
 
 
+class TestBridgeConcurrencyLock(unittest.TestCase):
+    def test_lock_released_on_dispatch_failure_and_context_exit(self):
+        from unittest import mock
+        from src import mtb_bridge
+
+        # 失败路径：Dispatch 抛异常后互斥锁必须被释放，不能死锁
+        with mock.patch.object(mtb_bridge, "list_minitab_pids", return_value=set()), mock.patch.object(
+            mtb_bridge.pythoncom, "CoInitialize"
+        ), mock.patch.object(mtb_bridge.pythoncom, "CoUninitialize"), mock.patch.object(
+            mtb_bridge.win32com.client, "Dispatch", side_effect=RuntimeError("no minitab")
+        ):
+            with self.assertRaises(mtb_bridge.BridgeError):
+                mtb_bridge.MinitabBridge()
+        self.assertTrue(mtb_bridge._MINITAB_LOCK.acquire(blocking=False))
+        mtb_bridge._MINITAB_LOCK.release()
+
+        # 正常路径：with 语句退出时自动 shutdown 并释放互斥锁
+        fake_app = mock.MagicMock()
+        fake_app.Version = "22.4"
+        with mock.patch.object(mtb_bridge, "list_minitab_pids", return_value=set()), mock.patch.object(
+            mtb_bridge.pythoncom, "CoInitialize"
+        ), mock.patch.object(mtb_bridge.pythoncom, "CoUninitialize"), mock.patch.object(
+            mtb_bridge.win32com.client, "Dispatch", return_value=fake_app
+        ), mock.patch.object(mtb_bridge.MinitabBridge, "_detect_spawned_pids", return_value=set()):
+            with mtb_bridge.MinitabBridge() as bridge:
+                self.assertFalse(mtb_bridge._MINITAB_LOCK.acquire(blocking=False))
+                self.assertEqual(bridge.version, "22.4")
+        self.assertTrue(mtb_bridge._MINITAB_LOCK.acquire(blocking=False))
+        mtb_bridge._MINITAB_LOCK.release()
+
+
 if __name__ == "__main__":
     unittest.main()

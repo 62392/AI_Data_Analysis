@@ -29,7 +29,35 @@ class AnalysisError(RuntimeError):
     """分析流程中的业务错误（可直接展示给用户）。"""
 
 
+_CSV_SHEET_NAME = "CSV"
+_CSV_ENCODINGS = ("utf-8-sig", "gb18030", "gbk", "latin1")
+
+
+def _is_csv(file) -> bool:
+    return isinstance(file, (str, Path)) and Path(file).suffix.lower() == ".csv"
+
+
+def _read_csv(file) -> pd.DataFrame:
+    path = Path(file)
+    if not path.exists():
+        raise AnalysisError(f"找不到数据文件：{file}")
+    last_exc: Exception | None = None
+    for encoding in _CSV_ENCODINGS:
+        try:
+            return pd.read_csv(path, encoding=encoding)
+        except UnicodeDecodeError as exc:
+            last_exc = exc
+            continue
+        except Exception as exc:  # noqa: BLE001
+            raise AnalysisError(f"读取 CSV 失败：{type(exc).__name__}: {exc}") from exc
+    raise AnalysisError(f"读取 CSV 失败（编码无法识别）：{last_exc}")
+
+
 def list_sheets(file) -> list[str]:
+    if _is_csv(file):
+        if not Path(file).exists():
+            raise AnalysisError(f"找不到数据文件：{file}")
+        return [_CSV_SHEET_NAME]
     try:
         with pd.ExcelFile(file, engine="openpyxl") as excel:
             return list(excel.sheet_names)
@@ -40,6 +68,12 @@ def list_sheets(file) -> list[str]:
 
 
 def read_sheet(file, sheet=None) -> pd.DataFrame:
+    if _is_csv(file):
+        if sheet not in (None, "", 0, _CSV_SHEET_NAME):
+            raise AnalysisError(
+                f"CSV 文件只包含单一数据表（可用工作表：{_CSV_SHEET_NAME}），收到：{sheet!r}"
+            )
+        return _read_csv(file)
     try:
         return pd.read_excel(
             file,

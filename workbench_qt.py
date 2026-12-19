@@ -5,7 +5,6 @@ from __future__ import annotations
 import html
 import math
 import os
-import re
 import sys
 from pathlib import Path
 
@@ -46,6 +45,7 @@ if str(ROOT) not in sys.path:
 
 from src import analysis_core as core  # noqa: E402
 from src import doe_analysis  # noqa: E402
+from src import report as report_module  # noqa: E402
 from src.common import format_metric_value, setup_logging  # noqa: E402
 from src.export import export_report  # noqa: E402
 from src.interpret import format_interpretation_text  # noqa: E402
@@ -286,6 +286,70 @@ class ExportDialog(QDialog):
         return [key for key, checkbox in self.formats.items() if checkbox.isChecked()]
 
 
+class HistoryDialog(QDialog):
+    """最近分析 / DOE 报告历史列表弹窗，支持直接回看与二次导出。"""
+
+    def __init__(self, runs: list[dict], parent=None):
+        super().__init__(parent)
+        self.setStyleSheet(STYLE)
+        self.setWindowTitle("历史报告")
+        self.resize(760, 440)
+        self.selected_run_dir: str | None = None
+        layout = QVBoxLayout(self)
+
+        intro = QLabel("选择一条历史记录即可在主界面加载结果、查看图表或导出 Word / Excel / PDF。")
+        intro.setObjectName("muted")
+        layout.addWidget(intro)
+
+        self.list_widget = QListWidget()
+        for entry in runs:
+            method = entry.get("method") or "未知记录"
+            stamp = entry.get("finished_at") or entry.get("name") or ""
+            n_val = entry.get("n")
+            n_text = f" · n={n_val}" if n_val is not None else ""
+            conclusion = str(entry.get("conclusion") or "").strip().replace("\n", " ")
+            if len(conclusion) > 64:
+                conclusion = conclusion[:64] + "…"
+            summary_line = f"{method}{n_text}　[{stamp}]"
+            if conclusion:
+                summary_line += f"\n{conclusion}"
+            item = QListWidgetItem(summary_line)
+            item.setData(Qt.ItemDataRole.UserRole, entry.get("run_dir"))
+            self.list_widget.addItem(item)
+        if self.list_widget.count():
+            self.list_widget.setCurrentRow(0)
+        self.list_widget.itemDoubleClicked.connect(lambda _item: self.accept())
+        layout.addWidget(self.list_widget, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.load_button = buttons.addButton("查看报告", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.open_dir_button = buttons.addButton("打开目录", QDialogButtonBox.ButtonRole.ActionRole)
+        self.load_button.setEnabled(self.list_widget.count() > 0)
+        self.open_dir_button.setEnabled(self.list_widget.count() > 0)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        self.open_dir_button.clicked.connect(self._open_selected_dir)
+        layout.addWidget(buttons)
+
+    def _current_run_dir(self) -> str | None:
+        item = self.list_widget.currentItem()
+        if item is None:
+            return None
+        return item.data(Qt.ItemDataRole.UserRole)
+
+    def _open_selected_dir(self):
+        run_dir = self._current_run_dir()
+        if run_dir and Path(run_dir).is_dir():
+            os.startfile(run_dir)
+
+    def accept(self):
+        run_dir = self._current_run_dir()
+        if not run_dir:
+            return
+        self.selected_run_dir = run_dir
+        super().accept()
+
+
 class DesignWorker(QRunnable):
     def __init__(self, kwargs):
         super().__init__()
@@ -328,6 +392,7 @@ class QtWorkbench(QMainWindow):
         self.scope_df: pd.DataFrame | None = None
         self.row_filters: list[dict] = []
         self.column_selectors: list[QComboBox] = []
+        self.param_inputs: dict[str, tuple[QLineEdit, str, float | None]] = {}
         self.factor_list: QListWidget | None = None
         self.response_combo: QComboBox | None = None
         self.last_result: dict | None = None
@@ -361,7 +426,7 @@ class QtWorkbench(QMainWindow):
         title_block.addWidget(title)
         title_block.addWidget(subtitle)
         hbox.addLayout(title_block, 1)
-        self.status_label = QLabel("选择 Excel 文件开始")
+        self.status_label = QLabel("选择数据文件开始")
         self.status_label.setObjectName("headerStatus")
         hbox.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         page.addWidget(header)
@@ -370,16 +435,16 @@ class QtWorkbench(QMainWindow):
         source_grid = QGridLayout(source)
         source_grid.setContentsMargins(16, 18, 16, 14)
         source_grid.setHorizontalSpacing(10)
-        self.file_label = QLabel("尚未选择 Excel 文件")
+        self.file_label = QLabel("尚未选择数据文件（Excel / CSV）")
         self.file_label.setObjectName("muted")
         self.file_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.sheet_combo = QComboBox()
         self.sheet_combo.setMinimumWidth(190)
-        self.sheet_combo.currentTextChanged.connect(self.load_sheet)
+        self.sheet_combo.currentTextChanged.connect(self.load_sheet_async)
         self.scope_button = QPushButton("筛选数据范围")
         self.scope_button.setEnabled(False)
         self.scope_button.clicked.connect(self.open_scope)
-        browse = QPushButton("浏览 Excel")
+        browse = QPushButton("浏览文件")
         self.browse_button = browse
         browse.setObjectName("secondaryButton")
         browse.clicked.connect(self.choose_file)
@@ -388,11 +453,14 @@ class QtWorkbench(QMainWindow):
         self.doe_analysis_button = QPushButton("DOE 数据分析")
         self.doe_analysis_button.setEnabled(False)
         self.doe_analysis_button.clicked.connect(self.select_doe_analysis)
+        self.history_button = QPushButton("历史报告")
+        self.history_button.clicked.connect(self.open_history_dialog)
         source_grid.addWidget(QLabel("文件"), 0, 0)
         source_grid.addWidget(self.file_label, 0, 1, 1, 3)
         source_grid.addWidget(browse, 0, 4)
         source_grid.addWidget(self.design_button, 0, 5)
         source_grid.addWidget(self.doe_analysis_button, 0, 6)
+        source_grid.addWidget(self.history_button, 0, 7)
         source_grid.addWidget(QLabel("工作表"), 1, 0)
         source_grid.addWidget(self.sheet_combo, 1, 1)
         source_grid.addWidget(self.scope_button, 1, 2)
@@ -478,10 +546,11 @@ class QtWorkbench(QMainWindow):
         self.selector_form = QFormLayout()
         self.selector_form.setVerticalSpacing(10)
         form.addRow(self.selector_form)
-        self.params_edit = QLineEdit()
-        self.params_edit.setPlaceholderText("例如：lsl=44, usl=56")
-        self.params_edit.textChanged.connect(self._configuration_changed)
-        form.addRow("方法参数", self.params_edit)
+        self.params_container = QWidget()
+        self.params_form = QFormLayout(self.params_container)
+        self.params_form.setContentsMargins(0, 0, 0, 0)
+        self.params_form.setVerticalSpacing(10)
+        form.addRow(self.params_container)
         self.alpha_edit = QLineEdit("0.05")
         self.alpha_edit.setMaximumWidth(100)
         self.alpha_edit.textChanged.connect(self._configuration_changed)
@@ -562,15 +631,31 @@ class QtWorkbench(QMainWindow):
 
     def choose_file(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择 Excel 文件", str(ROOT), "Excel 文件 (*.xlsx *.xlsm)"
+            self,
+            "选择数据文件",
+            str(ROOT),
+            "数据文件 (*.xlsx *.xlsm *.csv);;Excel 文件 (*.xlsx *.xlsm);;CSV 文件 (*.csv)",
         )
         if not path:
             return
-        try:
-            sheets = core.list_sheets(path)
-        except core.AnalysisError as exc:
-            QMessageBox.critical(self, "读取失败", str(exc))
-            return
+        self._start_file_load(path)
+
+    def _start_file_load(self, path: str):
+        """在后台线程读取工作表列表及首个工作表，避免大文件阻塞界面。"""
+        def _read_initial(file_path: str):
+            sheets = core.list_sheets(file_path)
+            first_df = core.read_sheet(file_path, sheets[0]) if sheets else None
+            return file_path, sheets, first_df
+
+        self._set_busy("正在读取数据文件…")
+        worker = CallableWorker(_read_initial, path)
+        worker.signals.finished.connect(self._file_loaded)
+        worker.signals.failed.connect(self._load_failed)
+        self.active_worker = worker
+        self.thread_pool.start(worker)
+
+    def _file_loaded(self, payload):
+        path, sheets, first_df = payload
         self.file_path = path
         self.file_label.setText(path)
         self.sheet = None
@@ -580,24 +665,40 @@ class QtWorkbench(QMainWindow):
         self.row_filters = []
         self._clear_current_result()
         self.table_model.clear()
-        self.run_button.setEnabled(False)
-        self.scope_button.setEnabled(False)
-        self.doe_analysis_button.setEnabled(False)
         self.sheet_combo.blockSignals(True)
         self.sheet_combo.clear()
         self.sheet_combo.addItems(sheets)
         self.sheet_combo.blockSignals(False)
-        self.sheet_combo.setEnabled(bool(sheets))
-        if sheets:
-            self.load_sheet(sheets[0])
-            self._update_stepper(2)
+        if sheets and first_df is not None:
+            self._apply_loaded_sheet(sheets[0], first_df)
+            self._set_idle(f"数据已加载 · {len(first_df):,} 行 / {len(first_df.columns)} 列")
         else:
             self.preview_label.setText("工作簿中没有可读取的工作表")
-            self.status_label.setText("未找到可用工作表")
             self._update_stepper(0)
-        self._refresh_stepper()
+            self._set_idle("未找到可用工作表")
+
+    def load_sheet_async(self, sheet: str):
+        """切换工作表时在后台线程加载，避免大表冻结主线程。"""
+        if not self.file_path or not sheet or sheet == self.sheet:
+            return
+        self._set_busy(f"正在读取工作表 {sheet}…")
+        worker = CallableWorker(lambda fp, sh: (sh, core.read_sheet(fp, sh)), self.file_path, sheet)
+        worker.signals.finished.connect(self._sheet_loaded)
+        worker.signals.failed.connect(self._load_failed)
+        self.active_worker = worker
+        self.thread_pool.start(worker)
+
+    def _sheet_loaded(self, payload):
+        sheet, df = payload
+        self._apply_loaded_sheet(sheet, df)
+        self._set_idle(f"数据已加载 · {len(df):,} 行 / {len(df.columns)} 列")
+
+    def _load_failed(self, error: str):
+        self._set_idle("读取数据失败")
+        QMessageBox.critical(self, "读取失败", error)
 
     def load_sheet(self, sheet):
+        """同步加载工作表（保留用于脚本与单元测试直接调用）。"""
         if not self.file_path or not sheet:
             return
         try:
@@ -605,6 +706,9 @@ class QtWorkbench(QMainWindow):
         except core.AnalysisError as exc:
             QMessageBox.critical(self, "读取失败", str(exc))
             return
+        self._apply_loaded_sheet(sheet, df)
+
+    def _apply_loaded_sheet(self, sheet: str, df: pd.DataFrame):
         if self.sheet is not None and self.sheet != sheet:
             self.row_filters = []
             self._clear_current_result()
@@ -697,14 +801,22 @@ class QtWorkbench(QMainWindow):
             for combo in self.column_selectors:
                 combo.currentIndexChanged.connect(self._configuration_changed)
 
-        defaults = []
-        for key, default, _label in spec.params:
-            if default is None or (isinstance(default, float) and math.isnan(default)):
-                defaults.append(f"{key}=")
+        while self.params_form.rowCount():
+            self.params_form.removeRow(0)
+        self.param_inputs = {}
+        for key, default, param_label in spec.params:
+            field = QLineEdit()
+            if default is None:
+                field.setPlaceholderText("必填，输入数字")
+            elif isinstance(default, float) and math.isnan(default):
+                field.setPlaceholderText("可选，留空不使用")
             else:
-                defaults.append(f"{key}={default:g}")
-        self.params_edit.setText(", ".join(defaults))
-        self.params_edit.setEnabled(bool(spec.params))
+                field.setText(f"{default:g}")
+                field.setPlaceholderText(f"默认 {default:g}")
+            field.textChanged.connect(self._configuration_changed)
+            self.params_form.addRow(param_label, field)
+            self.param_inputs[key] = (field, param_label, default)
+        self.params_container.setVisible(bool(spec.params))
         if self.df is not None and method_was_selected:
             self.current_step = max(self.current_step, 3)
         self._configuration_changed()
@@ -713,13 +825,27 @@ class QtWorkbench(QMainWindow):
         if self.df is None:
             return
         scope = self.scope_df if self.scope_df is not None else self.df
-        labels = [f"{i + 1} · {name}" for i, name in enumerate(self.df.columns)]
-        if core.get_method(self.method_combo.currentText()).n_columns is None:
+        spec = core.get_method(self.method_combo.currentText())
+
+        col_meta: list[tuple[str, bool]] = []
+        for i, name in enumerate(self.df.columns):
+            series = scope.iloc[:, i]
+            non_null = int(series.notna().sum())
+            numeric_valid = int(pd.to_numeric(series, errors="coerce").notna().sum())
+            is_numeric = numeric_valid > 0 and (non_null == 0 or numeric_valid >= non_null * 0.5)
+            if is_numeric:
+                label = f"{i + 1} · {name}（数值，{numeric_valid:,} 行）"
+            else:
+                n_unique = int(series.dropna().nunique())
+                label = f"{i + 1} · {name}（分类，{n_unique} 类）"
+            col_meta.append((label, is_numeric))
+
+        labels = [item[0] for item in col_meta]
+        if spec.n_columns is None:
             self.factor_list.clear()
             self.response_combo.clear()
-            for index, (name, label) in enumerate(zip(self.df.columns, labels)):
-                numeric = pd.to_numeric(scope.iloc[:, index], errors="coerce")
-                if not numeric.notna().any():
+            for index, (label, is_numeric) in enumerate(col_meta):
+                if not is_numeric:
                     continue
                 item = QListWidgetItem(label)
                 item.setData(Qt.ItemDataRole.UserRole, index)
@@ -734,12 +860,21 @@ class QtWorkbench(QMainWindow):
                     item.setSelected(True)
             response_name = detected.get("response")
             if response_name is not None:
-                index = next((i for i in range(self.response_combo.count()) if str(self.df.columns[self.response_combo.itemData(i)]) == response_name), -1)
+                index = next(
+                    (
+                        i
+                        for i in range(self.response_combo.count())
+                        if str(self.df.columns[self.response_combo.itemData(i)]) == response_name
+                    ),
+                    -1,
+                )
                 if index >= 0:
                     self.response_combo.setCurrentIndex(index)
         else:
-            used_columns = set()
-            for combo in self.column_selectors:
+            used_columns: set[int] = set()
+            kinds = spec.column_kinds or ("numeric",) * len(self.column_selectors)
+            for slot, combo in enumerate(self.column_selectors):
+                expected_kind = kinds[slot] if slot < len(kinds) else "numeric"
                 current = combo.currentData()
                 combo.blockSignals(True)
                 combo.clear()
@@ -749,7 +884,19 @@ class QtWorkbench(QMainWindow):
                 if current is not None and 0 <= current < combo.count() and current not in used_columns:
                     selected = current
                 else:
-                    selected = next((i for i in range(combo.count()) if i not in used_columns), 0)
+                    # 优先匹配与角色类型（numeric / category）一致的未使用列
+                    want_numeric = expected_kind != "category"
+                    preferred = next(
+                        (
+                            i
+                            for i in range(combo.count())
+                            if i not in used_columns and col_meta[i][1] == want_numeric
+                        ),
+                        None,
+                    )
+                    if preferred is None:
+                        preferred = next((i for i in range(combo.count()) if i not in used_columns), 0)
+                    selected = preferred
                 if combo.count():
                     combo.setCurrentIndex(selected)
                     used_columns.add(selected)
@@ -818,17 +965,16 @@ class QtWorkbench(QMainWindow):
             return "显著性水平 α 需要是 0 到 1 之间的数字。"
         if not 0 < alpha < 1:
             return "显著性水平 α 需要大于 0 且小于 1。"
-        for item in re.split(r"[,，\s]+", self.params_edit.text().strip()):
-            if not item:
+        for _key, (field, param_label, default) in self.param_inputs.items():
+            text = field.text().strip()
+            if not text:
+                if default is None:
+                    return f"请填写必填参数：{param_label}。"
                 continue
-            if "=" not in item:
-                return f"方法参数格式错误：{item}（请使用 key=value）。"
-            _key, value = item.split("=", 1)
-            if value.strip():
-                try:
-                    float(value)
-                except ValueError:
-                    return f"方法参数值需要是数字：{item}。"
+            try:
+                float(text)
+            except ValueError:
+                return f"参数「{param_label}」的值需要是数字。"
         return ""
 
     def _analysis_configuration_is_valid(self):
@@ -866,14 +1012,16 @@ class QtWorkbench(QMainWindow):
                 if len(set(columns)) != len(columns):
                     raise ValueError("所选变量列不能重复。")
             params = {}
-            for item in re.split(r"[,，\s]+", self.params_edit.text().strip()):
-                if not item:
+            for key, (field, param_label, default) in self.param_inputs.items():
+                text = field.text().strip()
+                if not text:
+                    if default is None:
+                        raise ValueError(f"缺少必需参数：{param_label}")
                     continue
-                if "=" not in item:
-                    raise ValueError(f"参数格式需要 key=value：{item}")
-                key, value = item.split("=", 1)
-                if value.strip():
-                    params[key.strip()] = float(value)
+                try:
+                    params[key] = float(text)
+                except ValueError as exc:
+                    raise ValueError(f"参数「{param_label}」的值必须是数字") from exc
         except ValueError as exc:
             QMessageBox.warning(self, "分析设置有误", str(exc) or "显著性水平 α 必须在 0 和 1 之间。")
             return
@@ -1040,12 +1188,19 @@ class QtWorkbench(QMainWindow):
         self.active_worker = worker
         self.thread_pool.start(worker)
 
-    def design_finished(self, result):
-        self.last_result = result
-        self.last_result_kind = "doe"
-        self._set_idle("DOE 设计已生成")
-        self.result_view.setHtml(
-            "<h2>DOE 设计已生成</h2>"
+    def _render_doe_html(self, result: dict) -> str:
+        style = (
+            "<style>"
+            "body { font-family: 'Microsoft YaHei UI'; color: #1E293B; line-height: 1.5; }"
+            "h2 { color: #14263D; margin-bottom: 6px; }"
+            "table { border-collapse: collapse; width: 100%; margin: 6px 0 12px 0; }"
+            "th, td { border: 1px solid #D8E1EC; padding: 5px 8px; text-align: left; }"
+            "th { background: #F1F5F9; color: #19344F; font-weight: 700; }"
+            "</style>"
+        )
+        return (
+            style
+            + "<h2>DOE 设计已生成</h2>"
             + "<table>"
             + "".join(
                 f"<tr><th>{html.escape(str(key))}</th><td>{html.escape(str(value))}</td></tr>"
@@ -1059,8 +1214,44 @@ class QtWorkbench(QMainWindow):
             + html.escape(str(result.get("report_md", "")))
             + "</p>"
         )
+
+    def design_finished(self, result):
+        self.last_result = result
+        self.last_result_kind = "doe"
+        self._set_idle("DOE 设计已生成")
+        self.result_view.setHtml(self._render_doe_html(result))
         self.open_report_button.setEnabled(True)
         self.export_button.setEnabled(True)
+        self._update_stepper(4)
+
+    def open_history_dialog(self, reports_root=None):
+        runs = report_module.list_recent_runs(root=reports_root, limit=30)
+        if not runs:
+            QMessageBox.information(self, "暂无历史报告", "reports 目录中还没有已保存的分析或 DOE 记录。")
+            return
+        dialog = HistoryDialog(runs, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.selected_run_dir:
+            self.load_historical_result(dialog.selected_run_dir)
+
+    def load_historical_result(self, run_dir: str | Path):
+        """从历史报告目录加载 result.json 并在结果区展示。"""
+        try:
+            result = report_module.load_run_result(run_dir)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "加载历史报告失败", str(exc))
+            return
+        self.last_result = result
+        if isinstance(result.get("metrics"), dict):
+            self.last_result_kind = "history"
+            self.result_view.setHtml(self._render_result_html(result))
+        else:
+            self.last_result_kind = "doe"
+            self.result_view.setHtml(self._render_doe_html(result))
+        self.open_report_button.setEnabled(True)
+        self.export_button.setEnabled(True)
+        label = result.get("method") or Path(run_dir).name
+        self.status_label.setText(f"已加载历史报告 · {label}")
+        self.task_state_label.setText(f"历史记录：{Path(run_dir).name}")
         self._update_stepper(4)
 
     def operation_failed(self, error):
@@ -1095,6 +1286,7 @@ class QtWorkbench(QMainWindow):
         self.sheet_combo.setEnabled(False)
         self.scope_button.setEnabled(False)
         self.doe_analysis_button.setEnabled(False)
+        self.history_button.setEnabled(False)
         self.open_report_button.setEnabled(False)
         self._set_configuration_enabled(False)
         for button in self._step_buttons:
@@ -1113,6 +1305,7 @@ class QtWorkbench(QMainWindow):
         self.sheet_combo.setEnabled(self.sheet_combo.count() > 0)
         self.scope_button.setEnabled(self.df is not None)
         self.doe_analysis_button.setEnabled(self.df is not None)
+        self.history_button.setEnabled(True)
         self.open_report_button.setEnabled(
             bool(self.last_result and self.last_result.get("run_dir"))
         )
@@ -1132,8 +1325,8 @@ class QtWorkbench(QMainWindow):
         self.method_combo.setEnabled(enabled)
         self.alpha_edit.setEnabled(enabled)
         self.show_minitab.setEnabled(enabled)
-        spec = core.get_method(self.method_combo.currentText())
-        self.params_edit.setEnabled(enabled and bool(spec.params))
+        for field, _label, _default in self.param_inputs.values():
+            field.setEnabled(enabled)
         for combo in self.column_selectors:
             combo.setEnabled(enabled)
         if self.factor_list is not None:
