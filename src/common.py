@@ -3,11 +3,26 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from config.settings import LOGS_DIR
+
+_CJK_BREAK_RE = re.compile(
+    r"(?<=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])[\r\n\t]+(?=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])"
+)
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def clean_label(text) -> str:
+    """清理表头/标签中的换行与多余空白，便于图表、报告表格与界面单行展示。"""
+    s = str(text if text is not None else "").strip()
+    if not s:
+        return ""
+    s = _CJK_BREAK_RE.sub("", s)
+    return _WHITESPACE_RE.sub(" ", s).strip()
 
 
 def now_stamp() -> str:

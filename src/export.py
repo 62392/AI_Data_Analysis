@@ -86,6 +86,7 @@ _CHART_LABELS = {
     "grouped_scatter": "散点拟合图",
     "multi_vari": "多变量图（Multi-Vari）",
     "corr_heatmap": "数值变量相关性热力图",
+    "corr_r_p_bar": "各因素相关系数 r & P 值对照图",
     "screening_pareto": "多因子关键原因筛查排序图",
     "sixpack": "过程能力六合一汇总图（拼接版）",
 }

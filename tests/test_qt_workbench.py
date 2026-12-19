@@ -10,9 +10,11 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication, QDialog
     from workbench_qt import DesignDialog, QtWorkbench, ScopeDialog
 except ImportError:  # optional prototype dependency
+    Qt = None
     QApplication = None
     QDialog = None
     QtWorkbench = None
@@ -342,6 +344,58 @@ class TestQtWorkbench(unittest.TestCase):
             self.assertIn("温度", window.explore_target_combo.currentText())
             items_text = [window.explore_target_combo.itemText(i) for i in range(window.explore_target_combo.count())]
             self.assertTrue(any("厚度" in text for text in items_text))
+        window.close()
+
+    def test_factor_quick_select_buttons_and_clean_multiline_headers(self):
+        window = QtWorkbench()
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "factors.csv"
+            pd.DataFrame(
+                {
+                    "序列": list(range(1, 13)),
+                    "机台": ["M1"] * 6 + ["M2"] * 6,
+                    "固定参数": [1.0] * 12,
+                    "氨气\n流量": [7.0 + 0.1 * i for i in range(12)],
+                    "挤出\n速度": [9800 - 10 * i for i in range(12)],
+                    "CT": [5.5 + 0.08 * i for i in range(12)],
+                }
+            ).to_csv(csv_path, index=False, encoding="utf-8-sig")
+
+            window.file_path = str(csv_path)
+            window.load_sheet("CSV")
+            # 表头换行在列表与下拉框中已清理为单行
+            factor_texts = [window.explore_factors_list.item(i).text() for i in range(window.explore_factors_list.count())]
+            self.assertTrue(any("氨气流量" in t and "\n" not in t for t in factor_texts))
+
+            # 把 CT 设为目标 Y（索引 5）
+            pos = window.explore_target_combo.findData(5)
+            window.explore_target_combo.setCurrentIndex(pos)
+
+            # 全选数值列：应只选 氨气流量(3)、挤出速度(4)，跳过 序列(0)、机台(1)、固定参数(2)、目标CT(5)
+            window.select_numeric_factors()
+            selected_num = {
+                window.explore_factors_list.item(i).data(Qt.ItemDataRole.UserRole)
+                for i in range(window.explore_factors_list.count())
+                if window.explore_factors_list.item(i).isSelected()
+            }
+            self.assertEqual(selected_num, {3, 4})
+            self.assertEqual(window.factors_count_label.text(), "已选 2 列")
+            _, charts = window._selected_plan_items()
+            self.assertIn("corr_r_p_bar", {c["id"] for c in charts})
+
+            # 全选：额外纳入分类列 机台(1)，仍跳过 序列(0)、固定参数(2)、目标CT(5)
+            window.select_all_factors()
+            selected_all = {
+                window.explore_factors_list.item(i).data(Qt.ItemDataRole.UserRole)
+                for i in range(window.explore_factors_list.count())
+                if window.explore_factors_list.item(i).isSelected()
+            }
+            self.assertEqual(selected_all, {1, 3, 4})
+            self.assertEqual(window.factors_count_label.text(), "已选 3 列")
+
+            # 清空
+            window.clear_selected_factors()
+            self.assertEqual(window.factors_count_label.text(), "已选 0 列")
         window.close()
 
 

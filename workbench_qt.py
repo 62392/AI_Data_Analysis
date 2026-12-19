@@ -52,7 +52,7 @@ from src import doe_analysis  # noqa: E402
 from src import explorer  # noqa: E402
 from src import planner  # noqa: E402
 from src import report as report_module  # noqa: E402
-from src.common import format_metric_value, setup_logging  # noqa: E402
+from src.common import clean_label, format_metric_value, setup_logging  # noqa: E402
 from src.export import _chart_label, export_report  # noqa: E402
 from src.interpret import format_interpretation_text  # noqa: E402
 
@@ -630,12 +630,48 @@ class QtWorkbench(QMainWindow):
         self.explore_target_combo.currentIndexChanged.connect(self._on_explore_vars_changed)
         var_form.addRow("目标变量 Y", self.explore_target_combo)
 
+        factors_box = QWidget()
+        factors_layout = QVBoxLayout(factors_box)
+        factors_layout.setContentsMargins(0, 0, 0, 0)
+        factors_layout.setSpacing(5)
+
+        factor_tools = QHBoxLayout()
+        factor_tools.setContentsMargins(0, 0, 0, 0)
+        factor_tools.setSpacing(6)
+        self.select_num_factors_btn = QPushButton("全选数值列")
+        self.select_num_factors_btn.setObjectName("miniButton")
+        self.select_num_factors_btn.setToolTip("一键选中全部非序号、非常数数值列（自动排除当前目标 Y）")
+        self.select_num_factors_btn.setEnabled(False)
+        self.select_num_factors_btn.clicked.connect(self.select_numeric_factors)
+        factor_tools.addWidget(self.select_num_factors_btn)
+
+        self.select_all_factors_btn = QPushButton("全选")
+        self.select_all_factors_btn.setObjectName("miniButton")
+        self.select_all_factors_btn.setToolTip("一键选中全部非序号、非常数候选列（含数值与分类列，自动排除目标 Y）")
+        self.select_all_factors_btn.setEnabled(False)
+        self.select_all_factors_btn.clicked.connect(self.select_all_factors)
+        factor_tools.addWidget(self.select_all_factors_btn)
+
+        self.clear_factors_btn = QPushButton("清空")
+        self.clear_factors_btn.setObjectName("miniButton")
+        self.clear_factors_btn.setToolTip("取消勾选所有候选因子")
+        self.clear_factors_btn.setEnabled(False)
+        self.clear_factors_btn.clicked.connect(self.clear_selected_factors)
+        factor_tools.addWidget(self.clear_factors_btn)
+
+        factor_tools.addStretch(1)
+        self.factors_count_label = QLabel("已选 0 列")
+        self.factors_count_label.setObjectName("muted")
+        factor_tools.addWidget(self.factors_count_label)
+        factors_layout.addLayout(factor_tools)
+
         self.explore_factors_list = QListWidget()
         self.explore_factors_list.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
         self.explore_factors_list.setMinimumHeight(112)
         self.explore_factors_list.setMaximumHeight(136)
         self.explore_factors_list.itemSelectionChanged.connect(self._on_explore_vars_changed)
-        var_form.addRow("候选因子 / X（可多选，支持数值与分类列）", self.explore_factors_list)
+        factors_layout.addWidget(self.explore_factors_list)
+        var_form.addRow("候选因子 / X（可多选，支持数值与分类列）", factors_box)
 
         self.explore_group_combo = QComboBox()
         self.explore_group_combo.setMinimumHeight(34)
@@ -1031,6 +1067,10 @@ class QtWorkbench(QMainWindow):
             self.profile_summary_label.setVisible(False)
             self.plan_button.setEnabled(False)
             self.run_plan_button.setEnabled(False)
+            self.select_num_factors_btn.setEnabled(False)
+            self.select_all_factors_btn.setEnabled(False)
+            self.clear_factors_btn.setEnabled(False)
+            self.factors_count_label.setText("已选 0 列")
             return
 
         self.column_profiles = planner.profile_dataframe(self.scope_df, alpha=self._current_alpha())
@@ -1050,6 +1090,9 @@ class QtWorkbench(QMainWindow):
         self.profile_summary_label.setText(summary)
         self.profile_summary_label.setVisible(True)
         self.plan_button.setEnabled(True)
+        self.select_num_factors_btn.setEnabled(True)
+        self.select_all_factors_btn.setEnabled(True)
+        self.clear_factors_btn.setEnabled(True)
 
         self._updating_explore = True
         try:
@@ -1064,8 +1107,9 @@ class QtWorkbench(QMainWindow):
             self.explore_target_combo.clear()
             target_candidates = [p for p in self.column_profiles if p["is_numeric"]]
             for p in target_candidates:
+                disp = clean_label(p["name"]) or p["name"]
                 self.explore_target_combo.addItem(
-                    f"{p['index'] + 1} · {p['name']}（{p['summary_tag']}）", p["index"]
+                    f"{p['index'] + 1} · {disp}（{p['summary_tag']}）", p["index"]
                 )
             # 优先非 ID 数值列作为默认目标 Y
             if prev_target is not None:
@@ -1081,7 +1125,8 @@ class QtWorkbench(QMainWindow):
 
             self.explore_factors_list.clear()
             for p in self.column_profiles:
-                item = QListWidgetItem(f"{p['index'] + 1} · {p['name']}（{p['summary_tag']}）")
+                disp = clean_label(p["name"]) or p["name"]
+                item = QListWidgetItem(f"{p['index'] + 1} · {disp}（{p['summary_tag']}）")
                 item.setData(Qt.ItemDataRole.UserRole, p["index"])
                 self.explore_factors_list.addItem(item)
                 if p["index"] in prev_factors:
@@ -1090,8 +1135,9 @@ class QtWorkbench(QMainWindow):
             self.explore_group_combo.clear()
             self.explore_group_combo.addItem("（不分组）", None)
             for p in cat_cols:
+                disp = clean_label(p["name"]) or p["name"]
                 self.explore_group_combo.addItem(
-                    f"{p['index'] + 1} · {p['name']}（{p['summary_tag']}）", p["index"]
+                    f"{p['index'] + 1} · {disp}（{p['summary_tag']}）", p["index"]
                 )
             if prev_group is not None:
                 pos = self.explore_group_combo.findData(prev_group)
@@ -1100,6 +1146,56 @@ class QtWorkbench(QMainWindow):
         finally:
             self._updating_explore = False
 
+        self._update_factors_count_label()
+        self.refresh_smart_plan()
+
+    def _update_factors_count_label(self):
+        target_col = self.explore_target_combo.currentData()
+        count = sum(
+            1
+            for i in range(self.explore_factors_list.count())
+            if self.explore_factors_list.item(i).isSelected()
+            and self.explore_factors_list.item(i).data(Qt.ItemDataRole.UserRole) != target_col
+        )
+        self.factors_count_label.setText(f"已选 {count} 列")
+
+    def select_numeric_factors(self):
+        """一键选中全部非序号、非常数数值列（自动排除当前目标 Y）。"""
+        if not self.column_profiles:
+            return
+        target_col = self.explore_target_combo.currentData()
+        wanted = {
+            p["index"]
+            for p in self.column_profiles
+            if p["kind"] == "numeric" and p["n_unique"] >= 2 and p["index"] != target_col
+        }
+        self._apply_factor_selection(wanted)
+
+    def select_all_factors(self):
+        """一键选中全部非序号、非常数候选列（数值与分类，自动排除当前目标 Y）。"""
+        if not self.column_profiles:
+            return
+        target_col = self.explore_target_combo.currentData()
+        wanted = {
+            p["index"]
+            for p in self.column_profiles
+            if p["kind"] in ("numeric", "category") and p["n_unique"] >= 2 and p["index"] != target_col
+        }
+        self._apply_factor_selection(wanted)
+
+    def clear_selected_factors(self):
+        """清空所有已勾选的候选因子。"""
+        self._apply_factor_selection(set())
+
+    def _apply_factor_selection(self, wanted_indices: set[int]):
+        self._updating_explore = True
+        try:
+            for i in range(self.explore_factors_list.count()):
+                item = self.explore_factors_list.item(i)
+                item.setSelected(item.data(Qt.ItemDataRole.UserRole) in wanted_indices)
+        finally:
+            self._updating_explore = False
+        self._update_factors_count_label()
         self.refresh_smart_plan()
 
     def _read_explore_specs(self) -> dict[str, float | None]:
@@ -1121,6 +1217,7 @@ class QtWorkbench(QMainWindow):
     def _on_explore_vars_changed(self, *_args):
         if self._updating_explore:
             return
+        self._update_factors_count_label()
         self.refresh_smart_plan()
 
     def apply_intent_plan(self):
@@ -1163,6 +1260,7 @@ class QtWorkbench(QMainWindow):
         finally:
             self._updating_explore = False
 
+        self._update_factors_count_label()
         self._render_smart_plan(plan)
         self.status_label.setText("已根据意图生成推荐方案，可勾选微调后执行")
 
@@ -1999,6 +2097,7 @@ QProgressBar#sideProgress { min-width: 10px; max-width: 10px; min-height: 220px;
 QPushButton#primaryButton { background: #0F766E; color: white; border: 0; font-weight: 700; padding: 10px 14px; }
 QPushButton#primaryButton:hover { background: #0B5D57; }
 QPushButton#secondaryButton { background: #FFFFFF; }
+QPushButton#miniButton { background: #FFFFFF; padding: 3px 9px; min-height: 22px; font-size: 12px; border-radius: 5px; }
 QTableView { background: #FFFFFF; alternate-background-color: #F5F8FC; border: 1px solid #D8E1EC; border-radius: 6px; gridline-color: #E8EEF4; selection-background-color: #CDEFE8; selection-color: #123B37; }
 QListWidget::item { padding: 6px; border-radius: 4px; }
 QListWidget::item:selected { background: #DDF1EE; color: #123B37; }

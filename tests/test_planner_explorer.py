@@ -94,8 +94,21 @@ class TestPlannerAndProfiling(unittest.TestCase):
         chart_ids = [item["id"] for item in plan["charts"]]
         self.assertIn("screen_factors", analysis_ids)
         self.assertIn("screening_pareto", chart_ids)
+        self.assertIn("corr_r_p_bar", chart_ids)
         self.assertIn("multi_vari", chart_ids)
         self.assertIn("corr_heatmap", chart_ids)
+
+    def test_parse_intent_matches_headers_with_embedded_newlines(self):
+        df = pd.DataFrame(
+            {
+                "氨气\n流量": [7.0, 7.2, 7.5, 7.8, 8.0, 8.2],
+                "挤出\n速度": [9800, 9700, 9600, 9500, 9400, 9300],
+                "CT": [5.8, 5.9, 6.1, 6.2, 6.4, 6.6],
+            }
+        )
+        parsed = planner.parse_intent(df, "分析氨气流量和挤出速度对CT的影响")
+        self.assertEqual(parsed["target_col"], 2)
+        self.assertEqual(set(parsed["factor_cols"]), {0, 1})
 
 
 class TestScreenerAndPlanExecutor(unittest.TestCase):
@@ -129,7 +142,9 @@ class TestScreenerAndPlanExecutor(unittest.TestCase):
         # 仅保留 Python 分析（避免在无 Minitab 环境单测里启动 COM）+ 勾选全部推荐自由图表
         python_analyses = [a for a in plan["analyses"] if a["engine"] == "python" and a["recommended"]]
         free_charts = [
-            c for c in plan["charts"] if c["id"] in ("screening_pareto", "multi_vari", "corr_heatmap", "sixpack")
+            c
+            for c in plan["charts"]
+            if c["id"] in ("screening_pareto", "corr_r_p_bar", "multi_vari", "corr_heatmap", "sixpack")
         ]
         # 额外加入独立直方图、运行图、Q-Q 图与区间图测试所有图表分支
         free_charts.extend(

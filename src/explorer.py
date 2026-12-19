@@ -28,7 +28,7 @@ from . import charts as charts_module
 from . import interpret as interpret_module
 from . import planner
 from . import report
-from .common import fmt_num, now_iso
+from .common import clean_label, fmt_num, now_iso
 from .methods import get_method
 from .mtb_bridge import MinitabBridge
 
@@ -72,7 +72,7 @@ def screen_factors(
 ) -> dict:
     """多因子关键原因筛查（Y vs 多个数值/分类 X）。"""
     target_idx = core._resolve_column(df, target_col)
-    target_name = str(df.columns[target_idx])
+    target_name = clean_label(df.columns[target_idx]) or str(df.columns[target_idx])
     y_series = pd.to_numeric(df.iloc[:, target_idx], errors="coerce")
     if int(y_series.notna().sum()) < 4:
         raise core.AnalysisError(f"目标列「{target_name}」有效数值少于 4 个，无法进行因子筛查")
@@ -89,7 +89,7 @@ def screen_factors(
     skipped: list[str] = []
 
     for idx in resolved_factors:
-        fname = str(df.columns[idx])
+        fname = clean_label(df.columns[idx]) or str(df.columns[idx])
         series = df.iloc[:, idx]
         non_null = int(series.notna().sum())
         num_x = pd.to_numeric(series, errors="coerce")
@@ -118,6 +118,8 @@ def screen_factors(
                     "kind": "数值",
                     "method_short": "相关/回归",
                     "n": int(x_arr.size),
+                    "r": r,
+                    "rho": rho,
                     "stat_text": f"r={r:.3f}, ρ={rho:.3f}",
                     "p_value": p_val,
                     "effect_val": r2,
@@ -456,6 +458,41 @@ def render_standalone_chart(
             corr_df, {"title": "数值变量 Pearson 相关性热力图"}, chart_dir / "corr_heatmap.png"
         )
 
+    if chart_id == "corr_r_p_bar":
+        t_idx = cfg["target"]
+        factors = cfg.get("factors") or []
+        y_series = pd.to_numeric(df.iloc[:, t_idx], errors="coerce")
+        items: list[dict[str, Any]] = []
+        for idx in factors:
+            if idx == t_idx:
+                continue
+            num_x = pd.to_numeric(df.iloc[:, idx], errors="coerce")
+            mask = y_series.notna() & num_x.notna()
+            x_arr = num_x[mask].to_numpy(dtype=float)
+            y_arr = y_series[mask].to_numpy(dtype=float)
+            finite = np.isfinite(x_arr) & np.isfinite(y_arr)
+            x_arr, y_arr = x_arr[finite], y_arr[finite]
+            if x_arr.size < 3 or np.ptp(x_arr) == 0 or np.ptp(y_arr) == 0:
+                continue
+            pr = scipy_stats.pearsonr(x_arr, y_arr)
+            if not (np.isfinite(pr.statistic) and np.isfinite(pr.pvalue)):
+                continue
+            items.append(
+                {
+                    "factor": clean_label(df.columns[idx]) or str(df.columns[idx]),
+                    "r": float(pr.statistic),
+                    "p_value": float(pr.pvalue),
+                    "n": int(x_arr.size),
+                }
+            )
+        if not items:
+            return None
+        return charts_module.corr_r_p_bar_figure(
+            items,
+            {"target_name": clean_label(df.columns[t_idx]) or str(df.columns[t_idx]), "alpha": alpha},
+            chart_dir / "corr_r_p_bar.png",
+        )
+
     if chart_id == "screening_pareto":
         t_idx = cfg["target"]
         factors = cfg.get("factors") or []
@@ -464,7 +501,7 @@ def render_standalone_chart(
             screening_ranking = screened["ranking"]
         return charts_module.screening_pareto_figure(
             screening_ranking,
-            {"target_name": str(df.columns[t_idx]), "alpha": alpha},
+            {"target_name": clean_label(df.columns[t_idx]) or str(df.columns[t_idx]), "alpha": alpha},
             chart_dir / "screening_pareto.png",
         )
 
@@ -567,7 +604,7 @@ def execute_plan(
             cols = list(item.get("columns") or [])
             for c_idx in cols:
                 if isinstance(c_idx, int) and 0 <= c_idx < scoped_df.shape[1]:
-                    cname = str(scoped_df.columns[c_idx])
+                    cname = clean_label(scoped_df.columns[c_idx]) or str(scoped_df.columns[c_idx])
                     if cname not in used_column_names:
                         used_column_names.append(cname)
 
@@ -685,7 +722,7 @@ def execute_plan(
     duration = time.perf_counter() - start_time
 
     target_label = (
-        str(scoped_df.columns[target_col])
+        clean_label(scoped_df.columns[target_col]) or str(scoped_df.columns[target_col])
         if target_col is not None and 0 <= target_col < scoped_df.shape[1]
         else "数据探索"
     )

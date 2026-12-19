@@ -19,6 +19,8 @@ import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
 
+from .common import clean_label
+
 _ID_NAME_RE = re.compile(r"^(序号|序列|编号|id|index|no\.?|row|行号|标准序|运行序)$", re.IGNORECASE)
 
 
@@ -214,22 +216,33 @@ def parse_intent(
     profiles = profiles if profiles is not None else profile_dataframe(df)
     specs = _extract_specs_from_text(text)
 
-    # 按列名长度倒序匹配，避免短列名误命中长列名子串
+    # 按列名长度倒序匹配，避免短列名误命中长列名子串；同时兼容表头含换行符的列（如 "氨气\n流量"）
     lower_text = text.lower()
-    matched_positions: list[tuple[int, int, dict]] = []
+    matched_positions: list[tuple[int, int, dict, int]] = []
     occupied: list[tuple[int, int]] = []
-    for info in sorted(profiles, key=lambda p: len(p["name"]), reverse=True):
-        col_name = info["name"].strip()
-        if not col_name:
+    for info in sorted(profiles, key=lambda p: len(clean_label(p["name"])), reverse=True):
+        raw_name = info["name"].strip()
+        cleaned_name = clean_label(info["name"])
+        candidates = []
+        for cand in (raw_name, cleaned_name):
+            if cand and cand not in candidates:
+                candidates.append(cand)
+        if not candidates:
             continue
-        pos = lower_text.find(col_name.lower())
-        if pos < 0:
+        hit: tuple[int, int] | None = None
+        for cand in candidates:
+            pos = lower_text.find(cand.lower())
+            if pos >= 0:
+                hit = (pos, len(cand))
+                break
+        if hit is None:
             continue
-        span = (pos, pos + len(col_name))
+        pos, match_len = hit
+        span = (pos, pos + match_len)
         if any(not (span[1] <= a or span[0] >= b) for a, b in occupied):
             continue
         occupied.append(span)
-        matched_positions.append((pos, info["index"], info))
+        matched_positions.append((pos, info["index"], info, match_len))
     matched_positions.sort(key=lambda item: item[0])
     matched_profiles = [item[2] for item in matched_positions]
 
@@ -238,13 +251,13 @@ def parse_intent(
     group_col: int | None = None
 
     # 尝试从"影响 Y" / "对 Y 的影响" / "Y 的能力/分布/控制图"识别目标列
-    for pos, idx, info in matched_positions:
+    for pos, idx, info, match_len in matched_positions:
         if not info["is_numeric"] or info["is_id_like"]:
             continue
-        before = text[max(0, pos - 6) : pos]
-        after = text[pos + len(info["name"]) : pos + len(info["name"]) + 8]
-        if any(kw in before for kw in ("影响", "对", "决定", "预测", "响应")) or any(
-            kw in after for kw in ("的影响", "的能力", "合格", "是否正态", "稳定性", "波动", "差异")
+        before = text[max(0, pos - 4) : pos].rstrip(" ：:「『\"'(")
+        after = text[pos + match_len : pos + match_len + 6].lstrip(" ：:」』\"')")
+        if before.endswith(("影响", "对", "决定", "预测", "响应")) or after.startswith(
+            ("的影响", "的能力", "合格", "是否正态", "稳定性", "波动", "差异")
         ):
             target_col = idx
             break
@@ -527,9 +540,18 @@ def recommend_plan(
             "screening_pareto",
             "关键因子影响力排序图（Screening Pareto）",
             recommended=True,
-            reason="直观对比各因子对目标变量 Y 的显著程度",
+            reason="按 -log10(P) 综合排序全部数值与分类因子对目标 Y 的显著程度",
             config={"target": target_col, "factors": factor_cols},
         )
+        if len(numeric_factors) >= 2:
+            target_disp = clean_label(target_info["name"]) or target_info["name"]
+            add_chart(
+                "corr_r_p_bar",
+                f"各因素与 {target_disp} 的相关系数 r & P 值对照图",
+                recommended=True,
+                reason="双向条形图同时展示正负相关方向 r 与显著性 P 值，适合直接进汇报 PPT",
+                config={"target": target_col, "factors": numeric_factors},
+            )
 
         # 若所有因子都是 2 水平数值，推荐 DOE 试验分析
         if numeric_factors and len(numeric_factors) == len(factor_cols) and all(

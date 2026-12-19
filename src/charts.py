@@ -22,6 +22,7 @@ from matplotlib import ticker as mticker  # noqa: E402
 from scipy import stats  # noqa: E402
 
 from config.settings import CHART_DPI, FONT_FAMILY  # noqa: E402
+from .common import clean_label  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -1188,7 +1189,7 @@ def multi_vari_figure(frame, target_name: str, factor_names: list[str], meta: di
 
 def correlation_heatmap_figure(corr_df, meta: dict, out_path) -> str:
     """多数值变量 Pearson 相关性矩阵热力图。"""
-    labels = [str(col) for col in corr_df.columns]
+    labels = [clean_label(col) for col in corr_df.columns]
     matrix = corr_df.to_numpy(dtype=float)
     size = len(labels)
     fig_w = max(6.2, 0.85 * size + 2.2)
@@ -1211,32 +1212,140 @@ def correlation_heatmap_figure(corr_df, meta: dict, out_path) -> str:
     return _save(fig, out_path)
 
 
+def corr_r_p_bar_figure(items: list[dict], meta: dict, out_path) -> str:
+    """各因素与目标变量 Y 的相关系数 r 与 P 值双向分组条形图（适合汇报 PPT）。
+
+    Parameters
+    ----------
+    items : list[dict]
+        每项包含 ``factor`` (str), ``r`` (float), ``p_value`` (float), ``n`` (int)。
+        默认按 ``|r|`` 从大到小排列。
+    """
+    alpha = float(meta.get("alpha", 0.05))
+    target_name = clean_label(meta.get("target_name", "Y"))
+    valid_items = [
+        item for item in items
+        if np.isfinite(float(item.get("r", np.nan))) and np.isfinite(float(item.get("p_value", np.nan)))
+    ]
+    if not valid_items:
+        raise ValueError("没有可绘制的相关系数与 P 值数据")
+
+    # 按 |r| 从大到小排序（图上自上而下显示最强 → 最弱）
+    sorted_items = sorted(valid_items, key=lambda it: (-abs(float(it["r"])), float(it["p_value"])))
+    ordered = list(reversed(sorted_items[:20]))
+
+    labels = [clean_label(it["factor"]) for it in ordered]
+    r_vals = np.array([float(it["r"]) for it in ordered], dtype=float)
+    p_vals = np.clip(np.array([float(it["p_value"]) for it in ordered], dtype=float), 0.0, 1.0)
+    ns = [int(it["n"]) for it in ordered if it.get("n") is not None]
+    if ns:
+        n_min, n_max = min(ns), max(ns)
+        n_tag = f"n={n_min}" if n_min == n_max else f"n={n_min}~{n_max}"
+    else:
+        n_tag = ""
+
+    y = np.arange(len(ordered), dtype=float)
+    bar_h = 0.34
+    height = max(4.2, 0.48 * len(ordered) + 1.8)
+    fig, ax = plt.subplots(figsize=(9.6, height))
+
+    color_r = "#b81d24"
+    color_p = "#f0b400"
+
+    ax.barh(y + bar_h / 2, r_vals, height=bar_h, color=color_r, label="r（相关系数）", zorder=3)
+    ax.barh(y - bar_h / 2, p_vals, height=bar_h, color=color_p, label="P 值（0–1，越短越显著）", zorder=3)
+    ax.axvline(0.0, color="#475569", linewidth=1.0, zorder=4)
+
+    min_r = float(np.min(r_vals))
+    max_pos = float(max(np.max(r_vals), np.max(p_vals), 0.2))
+    x_min = min(-0.12, min_r - 0.16)
+    x_max = max(1.05, max_pos + 0.16)
+    # 适当对齐到 0.2 刻度，视觉更工整
+    x_min = float(np.floor(x_min * 5.0) / 5.0)
+    x_max = float(np.ceil(x_max * 5.0) / 5.0)
+    x_min = max(x_min, -1.2)
+    x_max = min(x_max, 1.25)
+    pad = (x_max - x_min) * 0.012
+
+    for yi, rv, pv in zip(y, r_vals, p_vals):
+        if rv >= 0:
+            ax.text(rv + pad, yi + bar_h / 2, f"{rv:.4f}", va="center", ha="left", fontsize=8.3, color="#1e293b")
+        else:
+            ax.text(rv - pad, yi + bar_h / 2, f"{rv:.4f}", va="center", ha="right", fontsize=8.3, color="#1e293b")
+        p_txt = "0.000" if pv < 0.001 else f"{pv:.3f}"
+        ax.text(pv + pad, yi - bar_h / 2, p_txt, va="center", ha="left", fontsize=8.0, color="#6b4f00")
+
+    ax.set_yticks(y)
+    ax.set_yticklabels(labels, fontsize=9.5)
+    ax.set_xlim(x_min, x_max)
+    ax.xaxis.set_major_locator(mticker.MultipleLocator(0.2))
+    ax.set_xlabel("相关系数 r / P 值", fontsize=9.5)
+    title_suffix = f"（{n_tag}）" if n_tag else ""
+    fig.suptitle(
+        f"各因素与 {target_name} 的相关系数及 P 值{title_suffix}",
+        fontsize=12.5,
+        fontweight="bold",
+        y=0.985,
+    )
+    ax.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.01),
+        ncol=2,
+        frameon=False,
+        fontsize=8.8,
+    )
+    ax.grid(axis="x", linestyle="-", alpha=0.22, color="#94a3b8", zorder=0)
+    ax.grid(axis="y", visible=False)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_visible(False)
+    ax.tick_params(axis="y", length=0)
+
+    fig.text(
+        0.5,
+        0.008,
+        f"注：P 值为双侧检验，P < 0.001 显示为 0.000；黄色条越短越显著（P < {alpha:g} 为显著）。",
+        ha="center",
+        va="bottom",
+        fontsize=8.0,
+        color="#64748b",
+    )
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout(rect=(0.0, 0.035, 1.0, 0.945))
+    fig.savefig(out_path, dpi=CHART_DPI, bbox_inches="tight")
+    plt.close(fig)
+    return str(out_path)
+
+
 def screening_pareto_figure(ranking: list[dict], meta: dict, out_path) -> str:
     """多因子关键原因筛查排序图（按 -log10(P) 展示显著性强度与显著阈值线）。"""
     alpha = float(meta.get("alpha", 0.05))
-    target_name = meta.get("target_name", "Y")
+    target_name = clean_label(meta.get("target_name", "Y"))
     threshold = float(-np.log10(max(alpha, 1e-12)))
 
     ordered = list(reversed(ranking[:15]))
-    labels = [f"{item['factor']}（{item['method_short']}）" for item in ordered]
+    labels = [f"{clean_label(item['factor'])}（{item['method_short']}）" for item in ordered]
     scores = [float(-np.log10(max(float(item["p_value"]), 1e-15))) for item in ordered]
     colors = [COLOR_ACCENT if float(item["p_value"]) <= alpha else COLOR_MAIN for item in ordered]
 
     height = max(3.6, 0.42 * len(ordered) + 1.5)
-    fig, ax = plt.subplots(figsize=(9.2, height))
+    fig, ax = plt.subplots(figsize=(9.6, height))
     bars = ax.barh(labels, scores, color=colors, height=0.62)
     ax.axvline(threshold, color=COLOR_ACCENT, linestyle="--", linewidth=1.4, label=f"显著阈值 α={alpha} (-log10 P = {threshold:.2f})")
     for bar, item, score in zip(bars, ordered, scores):
         eff = item.get("effect_text") or ""
         p_txt = _fmt_p(item["p_value"])
+        r_val = item.get("r")
+        r_part = f"r={float(r_val):+.3f}  " if r_val is not None and np.isfinite(float(r_val)) else ""
         ax.text(
             score + 0.08,
             bar.get_y() + bar.get_height() / 2,
-            f"P={p_txt}  {eff}".strip(),
+            f"{r_part}P={p_txt}  {eff}".strip(),
             va="center",
             fontsize=8.2,
         )
-    ax.set_xlim(0, max(max(scores, default=1.0), threshold) * 1.38 + 0.5)
+    ax.set_xlim(0, max(max(scores, default=1.0), threshold) * 1.46 + 0.6)
     ax.set_xlabel("显著性强度  -log10(P)")
     ax.set_title(f"多因子关键原因筛查排序 · 目标：{target_name}", fontsize=12)
     ax.legend(fontsize=8, loc="lower right")
