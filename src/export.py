@@ -56,6 +56,18 @@ _CHART_LABELS = {
     "doe_pareto": "DOE 效应 Pareto 图",
     "doe_main_effects": "DOE 主效应图",
     "doe_interactions": "DOE 交互作用图",
+    "histogram_fit": "分布直方图与正态拟合",
+    "run_chart": "顺序运行图",
+    "qq_plot": "正态 Q-Q 概率图",
+    "grouped_boxplot": "分组箱线散点图",
+    "two_group_boxplot": "两列分布对比箱线图",
+    "interval_plot": "分组均值区间图",
+    "grouped_histogram": "分组分布对比图",
+    "grouped_scatter": "散点拟合图",
+    "multi_vari": "多变量图（Multi-Vari）",
+    "corr_heatmap": "数值变量相关性热力图",
+    "screening_pareto": "多因子关键原因筛查排序图",
+    "sixpack": "过程能力六合一诊断图（Sixpack）",
 }
 
 

@@ -22,7 +22,9 @@ C:\AI_Data_Analysis\
 ├─ src\
 │  ├─ mtb_bridge.py        # 唯一直接调用 Minitab COM 的模块（含 P 值/描述统计解析器）
 │  ├─ methods.py           # 方法注册表：描述统计、正态性、相关性、回归、t 检验、ANOVA、能力、SPC、MSA
-│  ├─ analysis_core.py     # Excel 读取、列解析（多列按行对齐）、调度、结果落盘
+│  ├─ analysis_core.py     # Excel/CSV 读取、列解析（多列按行对齐）、调度、结果落盘
+│  ├─ planner.py           # 全表数据体检、自然语言意图解析、变量驱动智能推荐规划
+│  ├─ explorer.py          # 多因子关键原因筛查、自由组合图表与多步方案执行器
 │  ├─ spc.py               # 控制图 8 条判异规则（Western Electric / Minitab 检验）
 │  ├─ charts.py            # 直方图/箱线/运行图/Q-Q/散点/回归/能力/控制图（中文字体已配置）
 │  ├─ report.py            # result.json + report.md 渲染
@@ -43,6 +45,7 @@ C:\AI_Data_Analysis\
 │  ├─ test_export.py       # 报告导出测试（docx/xlsx/pdf 内容与图片）
 │  ├─ test_mcp_server.py   # MCP 工具函数 + stdio 协议往返测试
 │  ├─ test_interpret.py    # AI 解读层测试（不调用 LLM）
+│  ├─ test_planner_explorer.py # 数据体检、智能规划、多因子筛查与多步方案测试
 │  ├─ check_pipeline.py    # 端到端真机检查（需 Minitab）
 │  ├─ capture_fixtures.py  # 从真实 Minitab 采集测试样本
 │  └─ fixtures\            # 真实 Minitab 输出样本

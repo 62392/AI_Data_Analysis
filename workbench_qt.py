@@ -30,9 +30,11 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QProgressBar,
     QSpinBox,
+    QTabWidget,
     QTableView,
     QTextBrowser,
     QVBoxLayout,
@@ -45,6 +47,8 @@ if str(ROOT) not in sys.path:
 
 from src import analysis_core as core  # noqa: E402
 from src import doe_analysis  # noqa: E402
+from src import explorer  # noqa: E402
+from src import planner  # noqa: E402
 from src import report as report_module  # noqa: E402
 from src.common import format_metric_value, setup_logging  # noqa: E402
 from src.export import export_report  # noqa: E402
@@ -393,6 +397,11 @@ class QtWorkbench(QMainWindow):
         self.row_filters: list[dict] = []
         self.column_selectors: list[QComboBox] = []
         self.param_inputs: dict[str, tuple[QLineEdit, str, float | None]] = {}
+        self.column_profiles: list[dict] = []
+        self.current_plan: dict | None = None
+        self.plan_analysis_checks: list[tuple[QCheckBox, dict]] = []
+        self.plan_chart_checks: list[tuple[QCheckBox, dict]] = []
+        self._updating_explore = False
         self.factor_list: QListWidget | None = None
         self.response_combo: QComboBox | None = None
         self.last_result: dict | None = None
@@ -533,46 +542,149 @@ class QtWorkbench(QMainWindow):
         split.addWidget(sidebar)
 
         plan = QGroupBox("分析方案")
-        plan.setMinimumWidth(320)
-        plan.setMaximumWidth(430)
+        plan.setMinimumWidth(365)
+        plan.setMaximumWidth(480)
         plan_layout = QVBoxLayout(plan)
-        plan_layout.setContentsMargins(16, 18, 16, 14)
+        plan_layout.setContentsMargins(14, 18, 14, 14)
+        plan_layout.setSpacing(10)
+
+        self.mode_tabs = QTabWidget()
+
+        # ---------- Tab 0: 智能探索（变量驱动 + 意图驱动 + 自由勾选） ----------
+        explore_tab = QWidget()
+        explore_layout = QVBoxLayout(explore_tab)
+        explore_layout.setContentsMargins(6, 10, 6, 6)
+        explore_layout.setSpacing(8)
+
+        intent_row = QHBoxLayout()
+        self.intent_edit = QLineEdit()
+        self.intent_edit.setPlaceholderText("说出目标，如：看温度和机台对厚度的影响，规格 9.8~10.2")
+        self.intent_edit.returnPressed.connect(self.apply_intent_plan)
+        self.plan_button = QPushButton("智能规划")
+        self.plan_button.setObjectName("secondaryButton")
+        self.plan_button.setEnabled(False)
+        self.plan_button.clicked.connect(self.apply_intent_plan)
+        intent_row.addWidget(self.intent_edit, 1)
+        intent_row.addWidget(self.plan_button)
+        explore_layout.addLayout(intent_row)
+
+        var_form = QFormLayout()
+        var_form.setVerticalSpacing(8)
+        self.explore_target_combo = QComboBox()
+        self.explore_target_combo.currentIndexChanged.connect(self._on_explore_vars_changed)
+        var_form.addRow("目标变量 Y", self.explore_target_combo)
+
+        self.explore_factors_list = QListWidget()
+        self.explore_factors_list.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
+        self.explore_factors_list.setMaximumHeight(96)
+        self.explore_factors_list.itemSelectionChanged.connect(self._on_explore_vars_changed)
+        var_form.addRow("因子 / X（多选）", self.explore_factors_list)
+
+        self.explore_group_combo = QComboBox()
+        self.explore_group_combo.currentIndexChanged.connect(self._on_explore_vars_changed)
+        var_form.addRow("分组着色（可选）", self.explore_group_combo)
+
+        spec_row = QHBoxLayout()
+        spec_row.setSpacing(6)
+        self.spec_lsl = QLineEdit()
+        self.spec_lsl.setPlaceholderText("LSL")
+        self.spec_usl = QLineEdit()
+        self.spec_usl.setPlaceholderText("USL")
+        self.spec_target = QLineEdit()
+        self.spec_target.setPlaceholderText("目标")
+        self.spec_subgroup = QLineEdit()
+        self.spec_subgroup.setPlaceholderText("子组")
+        for field in (self.spec_lsl, self.spec_usl, self.spec_target, self.spec_subgroup):
+            field.textChanged.connect(self._on_explore_vars_changed)
+            spec_row.addWidget(field)
+        var_form.addRow("规格限（可选）", spec_row)
+        explore_layout.addLayout(var_form)
+
+        self.plan_reason_label = QLabel("导入数据后，勾选变量或输入意图，系统将自动推荐分析方法与可选图表。")
+        self.plan_reason_label.setObjectName("stepStatus")
+        self.plan_reason_label.setWordWrap(True)
+        explore_layout.addWidget(self.plan_reason_label)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll_inner = QWidget()
+        scroll_layout = QVBoxLayout(scroll_inner)
+        scroll_layout.setContentsMargins(2, 2, 2, 2)
+        scroll_layout.setSpacing(6)
+
+        lbl_a = QLabel("推荐统计分析（自由勾选，一次连跑）")
+        lbl_a.setObjectName("sectionSubTitle")
+        scroll_layout.addWidget(lbl_a)
+        self.plan_analyses_layout = QVBoxLayout()
+        self.plan_analyses_layout.setSpacing(4)
+        scroll_layout.addLayout(self.plan_analyses_layout)
+
+        lbl_c = QLabel("自由探索图表（与检验解耦，按需勾选）")
+        lbl_c.setObjectName("sectionSubTitle")
+        scroll_layout.addWidget(lbl_c)
+        self.plan_charts_layout = QVBoxLayout()
+        self.plan_charts_layout.setSpacing(4)
+        scroll_layout.addLayout(self.plan_charts_layout)
+        scroll_layout.addStretch(1)
+        scroll.setWidget(scroll_inner)
+        explore_layout.addWidget(scroll, 1)
+
+        self.run_plan_button = QPushButton("执行所选方案")
+        self.run_plan_button.setObjectName("primaryButton")
+        self.run_plan_button.setMinimumHeight(40)
+        self.run_plan_button.setEnabled(False)
+        self.run_plan_button.clicked.connect(self.start_smart_plan)
+        explore_layout.addWidget(self.run_plan_button)
+
+        self.mode_tabs.addTab(explore_tab, "智能探索")
+
+        # ---------- Tab 1: 经典单方法（精确控制单一方法与全部参数） ----------
+        classic_tab = QWidget()
+        classic_layout = QVBoxLayout(classic_tab)
+        classic_layout.setContentsMargins(6, 10, 6, 6)
+        classic_layout.setSpacing(8)
         form = QFormLayout()
-        form.setVerticalSpacing(12)
+        form.setVerticalSpacing(10)
         self.method_combo = QComboBox()
         self.method_combo.addItems(list(core.METHODS.keys()))
         self.method_combo.currentTextChanged.connect(self.method_changed)
         form.addRow("分析方法", self.method_combo)
         self.selector_form = QFormLayout()
-        self.selector_form.setVerticalSpacing(10)
+        self.selector_form.setVerticalSpacing(8)
         form.addRow(self.selector_form)
         self.params_container = QWidget()
         self.params_form = QFormLayout(self.params_container)
         self.params_form.setContentsMargins(0, 0, 0, 0)
-        self.params_form.setVerticalSpacing(10)
+        self.params_form.setVerticalSpacing(8)
         form.addRow(self.params_container)
         self.alpha_edit = QLineEdit("0.05")
         self.alpha_edit.setMaximumWidth(100)
         self.alpha_edit.textChanged.connect(self._configuration_changed)
         form.addRow("显著性水平 α", self.alpha_edit)
-        plan_layout.addLayout(form)
+        classic_layout.addLayout(form)
         self.method_hint = QLabel()
         self.method_hint.setObjectName("muted")
         self.method_hint.setWordWrap(True)
-        plan_layout.addWidget(self.method_hint)
+        classic_layout.addWidget(self.method_hint)
         self.show_minitab = QCheckBox("显示 Minitab 窗口（调试）")
         self.show_minitab.toggled.connect(self._configuration_changed)
-        plan_layout.addWidget(self.show_minitab)
+        classic_layout.addWidget(self.show_minitab)
         self.run_button = QPushButton("运行分析")
         self.run_button.setObjectName("primaryButton")
-        self.run_button.setMinimumHeight(42)
+        self.run_button.setMinimumHeight(40)
         self.run_button.setEnabled(False)
         self.run_button.clicked.connect(self.start_analysis)
-        plan_layout.addWidget(self.run_button)
-        self.validation_label = QLabel("请先导入 Excel 数据，再配置分析方案。")
+        classic_layout.addWidget(self.run_button)
+        self.validation_label = QLabel("请先导入数据文件，再配置分析方案。")
         self.validation_label.setObjectName("validationHint")
         self.validation_label.setWordWrap(True)
-        plan_layout.addWidget(self.validation_label)
+        classic_layout.addWidget(self.validation_label)
+        classic_layout.addStretch(1)
+
+        self.mode_tabs.addTab(classic_tab, "经典单方法")
+        plan_layout.addWidget(self.mode_tabs, 1)
+
         utility = QHBoxLayout()
         self.open_report_button = QPushButton("打开报告目录")
         self.open_report_button.setEnabled(False)
@@ -592,15 +704,19 @@ class QtWorkbench(QMainWindow):
         self.task_state_label = QLabel("就绪")
         self.task_state_label.setObjectName("muted")
         plan_layout.addWidget(self.task_state_label)
-        plan_layout.addStretch(1)
         split.addWidget(plan)
 
         right = QSplitter(Qt.Orientation.Vertical)
-        preview_box = QGroupBox("当前范围预览")
+        preview_box = QGroupBox("当前范围预览与数据体检")
         preview_layout = QVBoxLayout(preview_box)
         self.preview_label = QLabel("选择文件后显示数据预览")
         self.preview_label.setObjectName("muted")
         preview_layout.addWidget(self.preview_label)
+        self.profile_summary_label = QLabel("")
+        self.profile_summary_label.setObjectName("sideInfo")
+        self.profile_summary_label.setWordWrap(True)
+        self.profile_summary_label.setVisible(False)
+        preview_layout.addWidget(self.profile_summary_label)
         self.table = QTableView()
         self.table.setAlternatingRowColors(True)
         self.table.setSortingEnabled(False)
@@ -750,7 +866,267 @@ class QtWorkbench(QMainWindow):
             f"已筛选 {len(self.scope_df):,}/{len(self.df):,} 行" if self.row_filters else f"全表 · {len(self.df):,} 行"
         )
         self.populate_selectors()
+        self.populate_explore_panel()
         self._refresh_stepper()
+
+    # ------------------------------------------------------------------
+    # 智能探索模式：全表体检 → 意图/变量驱动规划 → 自由勾选执行
+    # ------------------------------------------------------------------
+    def _clear_layout_widgets(self, layout: QVBoxLayout) -> None:
+        while layout.count():
+            child = layout.takeAt(0)
+            widget = child.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def _current_alpha(self) -> float:
+        try:
+            val = float(self.alpha_edit.text())
+            if 0 < val < 1:
+                return val
+        except (AttributeError, ValueError):
+            pass
+        return 0.05
+
+    def populate_explore_panel(self):
+        if self.scope_df is None or self.scope_df.empty:
+            self.column_profiles = []
+            self.profile_summary_label.setVisible(False)
+            self.plan_button.setEnabled(False)
+            self.run_plan_button.setEnabled(False)
+            return
+
+        self.column_profiles = planner.profile_dataframe(self.scope_df, alpha=self._current_alpha())
+        num_cols = [p for p in self.column_profiles if p["kind"] == "numeric"]
+        cat_cols = [p for p in self.column_profiles if p["kind"] == "category"]
+        skew_cnt = sum(1 for p in num_cols if p["looks_normal"] is False)
+        out_cnt = sum(int(p["outlier_count"]) for p in num_cols)
+        miss_cnt = sum(int(p["missing"]) for p in self.column_profiles)
+        total_cells = max(1, len(self.scope_df) * max(1, len(self.column_profiles)))
+        summary = (
+            f"全表体检：{len(num_cols)} 数值列"
+            + (f"（{skew_cnt} 列偏态/非正态）" if skew_cnt else "")
+            + f" · {len(cat_cols)} 分类列"
+            + (f" · 共 {out_cnt} 处潜在离群" if out_cnt else "")
+            + (f" · 缺失率 {miss_cnt / total_cells * 100:.1f}%" if miss_cnt else " · 无缺失值")
+        )
+        self.profile_summary_label.setText(summary)
+        self.profile_summary_label.setVisible(True)
+        self.plan_button.setEnabled(True)
+
+        self._updating_explore = True
+        try:
+            prev_target = self.explore_target_combo.currentData()
+            prev_group = self.explore_group_combo.currentData()
+            prev_factors = {
+                self.explore_factors_list.item(i).data(Qt.ItemDataRole.UserRole)
+                for i in range(self.explore_factors_list.count())
+                if self.explore_factors_list.item(i).isSelected()
+            }
+
+            self.explore_target_combo.clear()
+            target_candidates = [p for p in self.column_profiles if p["is_numeric"]]
+            for p in target_candidates:
+                self.explore_target_combo.addItem(
+                    f"{p['index'] + 1} · {p['name']}（{p['summary_tag']}）", p["index"]
+                )
+            # 优先非 ID 数值列作为默认目标 Y
+            if prev_target is not None:
+                pos = self.explore_target_combo.findData(prev_target)
+                if pos >= 0:
+                    self.explore_target_combo.setCurrentIndex(pos)
+            else:
+                non_id = next((p["index"] for p in target_candidates if not p["is_id_like"]), None)
+                if non_id is not None:
+                    pos = self.explore_target_combo.findData(non_id)
+                    if pos >= 0:
+                        self.explore_target_combo.setCurrentIndex(pos)
+
+            self.explore_factors_list.clear()
+            for p in self.column_profiles:
+                item = QListWidgetItem(f"{p['index'] + 1} · {p['name']}（{p['summary_tag']}）")
+                item.setData(Qt.ItemDataRole.UserRole, p["index"])
+                self.explore_factors_list.addItem(item)
+                if p["index"] in prev_factors:
+                    item.setSelected(True)
+
+            self.explore_group_combo.clear()
+            self.explore_group_combo.addItem("（不分组）", None)
+            for p in cat_cols:
+                self.explore_group_combo.addItem(
+                    f"{p['index'] + 1} · {p['name']}（{p['summary_tag']}）", p["index"]
+                )
+            if prev_group is not None:
+                pos = self.explore_group_combo.findData(prev_group)
+                if pos >= 0:
+                    self.explore_group_combo.setCurrentIndex(pos)
+        finally:
+            self._updating_explore = False
+
+        self.refresh_smart_plan()
+
+    def _read_explore_specs(self) -> dict[str, float | None]:
+        specs: dict[str, float | None] = {}
+        for key, field in (
+            ("lsl", self.spec_lsl),
+            ("usl", self.spec_usl),
+            ("target", self.spec_target),
+            ("subgroup", self.spec_subgroup),
+        ):
+            text = field.text().strip()
+            if text:
+                try:
+                    specs[key] = float(text)
+                except ValueError:
+                    pass
+        return specs
+
+    def _on_explore_vars_changed(self, *_args):
+        if self._updating_explore:
+            return
+        self.refresh_smart_plan()
+
+    def apply_intent_plan(self):
+        """解析自然语言意图，自动勾选目标 Y / 因子 X / 分组 / 规格限并刷新推荐清单。"""
+        if self.scope_df is None or self.scope_df.empty:
+            return
+        intent = self.intent_edit.text().strip()
+        if not intent:
+            self.refresh_smart_plan()
+            return
+
+        plan = planner.recommend_plan(
+            self.scope_df,
+            intent_text=intent,
+            specs=self._read_explore_specs(),
+            alpha=self._current_alpha(),
+            profiles=self.column_profiles,
+        )
+        self._updating_explore = True
+        try:
+            if plan["target_col"] is not None:
+                pos = self.explore_target_combo.findData(plan["target_col"])
+                if pos >= 0:
+                    self.explore_target_combo.setCurrentIndex(pos)
+            selected_factors = set(plan["factor_cols"])
+            for i in range(self.explore_factors_list.count()):
+                item = self.explore_factors_list.item(i)
+                item.setSelected(item.data(Qt.ItemDataRole.UserRole) in selected_factors)
+            pos_g = self.explore_group_combo.findData(plan["group_col"])
+            self.explore_group_combo.setCurrentIndex(pos_g if pos_g >= 0 else 0)
+            for key, field in (
+                ("lsl", self.spec_lsl),
+                ("usl", self.spec_usl),
+                ("target", self.spec_target),
+                ("subgroup", self.spec_subgroup),
+            ):
+                val = plan["specs"].get(key)
+                if val is not None:
+                    field.setText(f"{val:g}")
+        finally:
+            self._updating_explore = False
+
+        self._render_smart_plan(plan)
+        self.status_label.setText("已根据意图生成推荐方案，可勾选微调后执行")
+
+    def refresh_smart_plan(self):
+        if self.scope_df is None or self.scope_df.empty:
+            return
+        target_col = self.explore_target_combo.currentData()
+        factor_cols = [
+            self.explore_factors_list.item(i).data(Qt.ItemDataRole.UserRole)
+            for i in range(self.explore_factors_list.count())
+            if self.explore_factors_list.item(i).isSelected()
+        ]
+        group_col = self.explore_group_combo.currentData()
+        plan = planner.recommend_plan(
+            self.scope_df,
+            target_col=target_col,
+            factor_cols=factor_cols,
+            group_col=group_col,
+            intent_text=self.intent_edit.text().strip(),
+            specs=self._read_explore_specs(),
+            alpha=self._current_alpha(),
+            profiles=self.column_profiles,
+        )
+        self._render_smart_plan(plan)
+
+    def _render_smart_plan(self, plan: dict):
+        self.current_plan = plan
+        self._clear_layout_widgets(self.plan_analyses_layout)
+        self._clear_layout_widgets(self.plan_charts_layout)
+        self.plan_analysis_checks = []
+        self.plan_chart_checks = []
+
+        reasons = plan.get("reasons") or []
+        self.plan_reason_label.setText("\n".join(f"• {r}" for r in reasons) if reasons else "自由勾选下方分析与图表后执行。")
+
+        for item in plan.get("analyses") or []:
+            tag = "Minitab" if item.get("engine") == "minitab" else "Python"
+            box = QCheckBox(f"{item['label']}  [{tag}]")
+            box.setChecked(bool(item.get("recommended")))
+            if item.get("reason"):
+                box.setToolTip(item["reason"])
+            box.toggled.connect(self._update_plan_run_state)
+            self.plan_analyses_layout.addWidget(box)
+            self.plan_analysis_checks.append((box, item))
+
+        for item in plan.get("charts") or []:
+            box = QCheckBox(item["label"])
+            box.setChecked(bool(item.get("recommended")))
+            if item.get("reason"):
+                box.setToolTip(item["reason"])
+            box.toggled.connect(self._update_plan_run_state)
+            self.plan_charts_layout.addWidget(box)
+            self.plan_chart_checks.append((box, item))
+
+        self._update_plan_run_state()
+
+    def _selected_plan_items(self) -> tuple[list[dict], list[dict]]:
+        analyses = [spec for box, spec in self.plan_analysis_checks if box.isChecked()]
+        charts = [spec for box, spec in self.plan_chart_checks if box.isChecked()]
+        return analyses, charts
+
+    def _update_plan_run_state(self, *_args):
+        analyses, charts = self._selected_plan_items()
+        ready = self.df is not None and (bool(analyses) or bool(charts))
+        if self.active_worker is None:
+            self.run_plan_button.setEnabled(ready)
+        if ready:
+            self.run_plan_button.setText(f"执行所选方案（{len(analyses)} 分析 · {len(charts)} 图表）")
+        else:
+            self.run_plan_button.setText("执行所选方案")
+        self._refresh_stepper()
+
+    def start_smart_plan(self):
+        if self.df is None:
+            QMessageBox.warning(self, "缺少数据", "请先选择数据文件。")
+            return
+        analyses, charts = self._selected_plan_items()
+        if not analyses and not charts:
+            QMessageBox.warning(self, "未选择项目", "请至少勾选一项分析或一张图表。")
+            return
+        alpha = self._current_alpha()
+        target_col = self.explore_target_combo.currentData()
+
+        self._set_busy(f"正在执行方案（{len(analyses)} 项分析 · {len(charts)} 张图表）…")
+        worker = CallableWorker(
+            explorer.execute_plan,
+            self.df,
+            selected_analyses=analyses,
+            selected_charts=charts,
+            target_col=target_col,
+            file=self.file_path or "",
+            sheet=self.sheet or "",
+            alpha=alpha,
+            row_filters=list(self.row_filters),
+            visible=self.show_minitab.isChecked(),
+            intent_text=self.intent_edit.text().strip(),
+        )
+        worker.signals.finished.connect(self.analysis_finished)
+        worker.signals.failed.connect(self.analysis_failed)
+        self.active_worker = worker
+        self.thread_pool.start(worker)
 
     def open_scope(self):
         if self.df is None:
@@ -1124,7 +1500,7 @@ class QtWorkbench(QMainWindow):
             + filter_line
             + (f"<table>{metrics_rows}</table>" if metrics_rows else "")
             + "".join(tables_html)
-            + "<h3>结论</h3><p>" + html.escape(result.get("conclusion", "")) + "</p>"
+            + "<h3>结论</h3><p>" + html.escape(result.get("conclusion", "")).replace("\n", "<br>") + "</p>"
             + (
                 "<h3>AI 解读与建议</h3><p>"
                 + html.escape(interpretation).replace("\n", "<br>")
@@ -1268,8 +1644,9 @@ class QtWorkbench(QMainWindow):
 
     def select_doe_analysis(self):
         if self.df is None:
-            self.status_label.setText("请先选择 Excel 文件")
+            self.status_label.setText("请先选择数据文件")
             return
+        self.mode_tabs.setCurrentIndex(1)
         self.method_combo.setCurrentText("DOE 试验分析")
         self._focus_analysis()
 
@@ -1280,6 +1657,8 @@ class QtWorkbench(QMainWindow):
         self.task_progress.setRange(0, 0)
         self.task_progress.setVisible(True)
         self.run_button.setEnabled(False)
+        self.run_plan_button.setEnabled(False)
+        self.plan_button.setEnabled(False)
         self.design_button.setEnabled(False)
         self.export_button.setEnabled(False)
         self.browse_button.setEnabled(False)
@@ -1299,6 +1678,7 @@ class QtWorkbench(QMainWindow):
         self.task_progress.setValue(100)
         self.task_progress.setVisible(True)
         self.run_button.setEnabled(self._analysis_configuration_is_valid())
+        self.plan_button.setEnabled(self.df is not None)
         self.design_button.setEnabled(True)
         self.export_button.setEnabled(self.last_result is not None)
         self.browse_button.setEnabled(True)
@@ -1314,6 +1694,7 @@ class QtWorkbench(QMainWindow):
             button.setEnabled(True)
         self.active_worker = None
         self._refresh_validation_state()
+        self._update_plan_run_state()
         self._refresh_stepper()
         self._hide_progress_timer.start()
 
@@ -1325,6 +1706,16 @@ class QtWorkbench(QMainWindow):
         self.method_combo.setEnabled(enabled)
         self.alpha_edit.setEnabled(enabled)
         self.show_minitab.setEnabled(enabled)
+        self.intent_edit.setEnabled(enabled)
+        self.explore_target_combo.setEnabled(enabled)
+        self.explore_factors_list.setEnabled(enabled)
+        self.explore_group_combo.setEnabled(enabled)
+        for field in (self.spec_lsl, self.spec_usl, self.spec_target, self.spec_subgroup):
+            field.setEnabled(enabled)
+        for box, _spec in self.plan_analysis_checks:
+            box.setEnabled(enabled)
+        for box, _spec in self.plan_chart_checks:
+            box.setEnabled(enabled)
         for field, _label, _default in self.param_inputs.values():
             field.setEnabled(enabled)
         for combo in self.column_selectors:
@@ -1409,6 +1800,11 @@ QWidget#appRoot { background: #F3F6FA; }
 QFrame#header { background: #14263D; border-radius: 12px; }
 QFrame#sidebar { background: #FFFFFF; border: 1px solid #D8E1EC; border-radius: 10px; }
 QLabel#sideTitle { color: #19344F; font-size: 12pt; font-weight: 700; padding: 2px 4px 8px 4px; }
+QLabel#sectionSubTitle { color: #19344F; font-size: 9.5pt; font-weight: 700; margin-top: 6px; }
+QTabWidget::pane { border: 1px solid #D8E1EC; border-radius: 8px; background: #FFFFFF; top: -1px; }
+QTabBar::tab { background: #E8EEF5; color: #31465B; padding: 7px 14px; border-top-left-radius: 7px; border-top-right-radius: 7px; margin-right: 4px; font-weight: 600; }
+QTabBar::tab:selected { background: #0F766E; color: #FFFFFF; }
+QScrollArea { background: transparent; }
 QLabel#sideInfo { color: #31576D; background: #EAF4F3; border: 1px solid #D7EAE7; border-radius: 7px; padding: 9px; }
 QLabel#stepStatus { color: #53697D; background: #F6F9FC; border: 1px solid #E4EBF2; border-radius: 7px; padding: 9px; }
 QLabel#validationHint { color: #8A5A14; background: #FFF8E8; border: 1px solid #F2DFB1; border-radius: 6px; padding: 7px 9px; }

@@ -24,6 +24,8 @@ from mcp.server.mcpserver import MCPServer
 from config.settings import BASE_DIR, REPORTS_DIR
 from . import analysis_core as core
 from . import doe
+from . import explorer
+from . import planner
 from . import report as report_module
 from .common import setup_logging
 from .export import export_report as _export_report
@@ -181,6 +183,88 @@ def list_columns(file: str, sheet: str | None = None) -> str:
         resolved_sheet = _first_sheet(path, sheet)
         columns = core.list_columns(path, resolved_sheet)
         return _ok(file=str(path), sheet=resolved_sheet or "", columns=columns)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@server.tool(
+    description=(
+        "对数据表执行全表体检：识别每列类型（数值/分类/序号/时间）、缺失率、偏度、"
+        "离群点个数和快速正态性初筛，辅助决定合适的统计方法与图表。"
+    )
+)
+def profile_data(file: str, sheet: str | None = None) -> str:
+    """全表列画像与数据体检。"""
+    try:
+        path = _resolve_file(file)
+        resolved_sheet = _first_sheet(path, sheet)
+        df = core.read_sheet(path, resolved_sheet)
+        profiles = planner.profile_dataframe(df)
+        return _ok(
+            file=str(path),
+            sheet=resolved_sheet or "",
+            rows=int(len(df)),
+            columns=profiles,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@server.tool(
+    description=(
+        "一键执行多因子关键原因筛查（Y-X Screening）：给定目标数值列 target 和多个候选因子列 factors"
+        "（可混合数值列和分类列，省略 factors 时自动筛查其余全部非序号列），"
+        "按显著性与效应量排序输出排序表、关键因子排序图和报告。"
+    )
+)
+def screen_factors(
+    file: str,
+    target: str,
+    factors: list[str] | None = None,
+    sheet: str | None = None,
+    alpha: float = 0.05,
+    make_charts: bool = True,
+    out_root: str | None = None,
+) -> str:
+    """多因子关键原因筛查。"""
+    try:
+        path = _resolve_file(file)
+        resolved_sheet = _first_sheet(path, sheet)
+        df = core.read_sheet(path, resolved_sheet)
+        target_idx = core._resolve_column(df, target)
+        if factors:
+            factor_indices = [core._resolve_column(df, col) for col in factors]
+        else:
+            profiles = planner.profile_dataframe(df, alpha=float(alpha))
+            factor_indices = [
+                p["index"]
+                for p in profiles
+                if p["index"] != target_idx and p["kind"] in ("numeric", "category")
+            ]
+        if not factor_indices:
+            raise ValueError("没有可供筛查的候选因子列")
+        result = explorer.execute_plan(
+            df,
+            selected_analyses=[
+                {
+                    "id": "screen_factors",
+                    "label": "多因子关键原因筛查（Y-X Screening）",
+                    "kind": "screening",
+                    "engine": "python",
+                    "columns": [target_idx] + factor_indices,
+                }
+            ],
+            selected_charts=[],
+            target_col=target_idx,
+            file=path,
+            sheet=resolved_sheet or "",
+            alpha=float(alpha),
+            out_root=_resolve_out_root(out_root),
+            interpret=True,
+        )
+        if not make_charts:
+            result["charts"] = []
+        return _ok(result=result)
     except Exception as exc:  # noqa: BLE001
         return _error(exc)
 

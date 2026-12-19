@@ -17,6 +17,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
 from matplotlib import ticker as mticker  # noqa: E402
 from scipy import stats  # noqa: E402
 
@@ -859,4 +860,478 @@ def doe_interactions_figure(interactions: dict, meta: dict, out_path) -> str:
         f"{meta.get('title', '交互作用图')} · {meta.get('response_name', '响应')}",
         fontsize=12,
     )
+    return _save(fig, out_path)
+
+
+# ---------------------------------------------------------------------------
+# 自由组合探索图表（不与单一统计检验绑死）
+# ---------------------------------------------------------------------------
+_PALETTE = [
+    "#2f6f9f",
+    "#c0392b",
+    "#27ae60",
+    "#e67e22",
+    "#8e44ad",
+    "#16a085",
+    "#d35400",
+    "#2c3e50",
+]
+
+
+def histogram_fit_figure(values, meta: dict, out_path) -> str:
+    """独立分布直方图 + 正态拟合 + KDE + 可选规格限。"""
+    x = _values_array(values)
+    n = int(x.size)
+    mean = float(np.mean(x))
+    sd = float(np.std(x, ddof=1)) if n >= 2 else 0.0
+    column = meta.get("column", "Y")
+    specs = meta.get("specs") or {}
+    lsl, usl, target = specs.get("lsl"), specs.get("usl"), specs.get("target")
+
+    fig, ax = plt.subplots(figsize=(7.6, 4.6))
+    ax.hist(x, bins="auto", density=True, color=COLOR_FILL, edgecolor="white", alpha=0.9)
+    if sd > 0:
+        lo = min([x.min()] + ([float(lsl)] if lsl is not None else []))
+        hi = max([x.max()] + ([float(usl)] if usl is not None else []))
+        grid = np.linspace(lo - 1.5 * sd, hi + 1.5 * sd, 240)
+        ax.plot(grid, stats.norm.pdf(grid, mean, sd), color=COLOR_ACCENT, linewidth=1.6, label="正态拟合")
+        if n >= 3:
+            try:
+                ax.plot(grid, stats.gaussian_kde(x)(grid), "k--", linewidth=1.2, label="KDE 密度")
+            except Exception:  # noqa: BLE001
+                pass
+    ax.axvline(mean, color="#333333", linestyle=":", linewidth=1.2, label=f"均值 = {mean:.6g}")
+    if lsl is not None:
+        ax.axvline(float(lsl), color=COLOR_ACCENT, linestyle="--", linewidth=1.4, label=f"LSL = {float(lsl):g}")
+    if usl is not None:
+        ax.axvline(float(usl), color=COLOR_ACCENT, linestyle="--", linewidth=1.4, label=f"USL = {float(usl):g}")
+    if target is not None:
+        ax.axvline(float(target), color="#27ae60", linestyle="-.", linewidth=1.4, label=f"目标 = {float(target):g}")
+    ax.set_title(f"分布直方图与正态拟合 · {column}（n={n}，SD={sd:.5g}）", fontsize=12)
+    ax.set_xlabel(column)
+    ax.set_ylabel("密度")
+    ax.legend(fontsize=8)
+    return _save(fig, out_path)
+
+
+def run_chart_figure(values, meta: dict, out_path) -> str:
+    """独立时间/顺序运行图（含均值、±2σ、±3σ 参考线与超界标红）。"""
+    x = _values_array(values)
+    n = int(x.size)
+    mean = float(np.mean(x))
+    sd = float(np.std(x, ddof=1)) if n >= 2 else 0.0
+    column = meta.get("column", "Y")
+
+    fig, ax = plt.subplots(figsize=(9.2, 4.3))
+    order = np.arange(1, n + 1)
+    idx = _subsample_indices(n, max_points=5000)
+    ax.plot(order[idx], x[idx], color=COLOR_MAIN, linewidth=1.1, marker="o" if idx.size <= 300 else None, markersize=3.8)
+    ax.axhline(mean, color="#27ae60", linewidth=1.3, label=f"均值 = {mean:.6g}")
+    if sd > 0:
+        ax.axhline(mean + 2 * sd, color="#e67e22", linestyle=":", linewidth=1.0, label="±2σ")
+        ax.axhline(mean - 2 * sd, color="#e67e22", linestyle=":", linewidth=1.0)
+        ax.axhline(mean + 3 * sd, color=COLOR_ACCENT, linestyle="--", linewidth=1.2, label="±3σ")
+        ax.axhline(mean - 3 * sd, color=COLOR_ACCENT, linestyle="--", linewidth=1.2)
+        out = np.abs(x - mean) > 3 * sd
+        if np.any(out):
+            ax.scatter(order[out], x[out], color=COLOR_ACCENT, s=46, zorder=4, label=f"超 ±3σ ({int(out.sum())}点)")
+    ax.set_title(f"顺序运行图 · {column}（n={n}）", fontsize=12)
+    ax.set_xlabel("观测序号")
+    ax.set_ylabel(column)
+    ax.legend(fontsize=8, loc="best")
+    return _save(fig, out_path)
+
+
+def qq_plot_figure(values, meta: dict, out_path) -> str:
+    """独立正态 Q-Q 概率图。"""
+    x = _values_array(values)
+    column = meta.get("column", "Y")
+    fig, ax = plt.subplots(figsize=(6.4, 5.0))
+    try:
+        (osm, osr), (slope, intercept, r) = stats.probplot(x, dist="norm")
+        idx = _subsample_indices(len(osm), max_points=4000)
+        ax.scatter(osm[idx], osr[idx], s=24, color=COLOR_MAIN, alpha=0.85, zorder=3)
+        ax.plot(osm, slope * osm + intercept, color=COLOR_ACCENT, linewidth=1.4, label=f"正态参考线 (r={r:.4f})")
+        ax.legend(fontsize=8)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("独立 Q-Q 图绘制失败：%s", exc)
+        ax.text(0.5, 0.5, "Q-Q 图不可用", ha="center", va="center", transform=ax.transAxes)
+    ax.set_title(f"正态 Q-Q 概率图 · {column}（n={x.size}）", fontsize=12)
+    ax.set_xlabel("理论分位数")
+    ax.set_ylabel("样本分位数")
+    return _save(fig, out_path)
+
+
+def interval_plot_figure(groups: dict, meta: dict, out_path) -> str:
+    """Minitab 风格区间图：各组均值与 (1-α) 置信区间误差棒。"""
+    names = list(groups.keys())
+    arrays = [_values_array(groups[name]) for name in names]
+    alpha = float(meta.get("alpha", 0.05))
+    ci_pct = _ci_pct(meta)
+
+    means, half_widths = [], []
+    for arr in arrays:
+        m = float(np.mean(arr))
+        means.append(m)
+        if arr.size >= 2:
+            se = float(np.std(arr, ddof=1)) / np.sqrt(arr.size)
+            t_crit = float(stats.t.ppf(1.0 - alpha / 2.0, arr.size - 1))
+            half_widths.append(t_crit * se)
+        else:
+            half_widths.append(0.0)
+
+    positions = np.arange(1, len(names) + 1)
+    fig, ax = plt.subplots(figsize=(max(7.0, 1.3 * len(names) + 3.0), 4.6))
+    ax.errorbar(
+        positions,
+        means,
+        yerr=half_widths,
+        fmt="o-",
+        color=COLOR_MAIN,
+        ecolor=COLOR_ACCENT,
+        elinewidth=1.8,
+        capsize=6,
+        markersize=7,
+        linewidth=1.2,
+        label=f"均值 ± {ci_pct} CI",
+    )
+    all_vals = np.concatenate(arrays) if arrays else np.array([0.0])
+    grand_mean = float(np.mean(all_vals))
+    ax.axhline(grand_mean, color="#7f8c8d", linestyle="--", linewidth=1.1, label=f"总均值 = {grand_mean:.6g}")
+    ax.set_xticks(positions)
+    ax.set_xticklabels(names, rotation=20 if len(names) > 6 else 0)
+    ax.set_title(
+        f"区间图（{ci_pct} 置信区间）· {meta.get('response_name', 'Y')} ~ {meta.get('factor_name', '分组')}",
+        fontsize=12,
+    )
+    ax.set_ylabel(meta.get("response_name", "数值"))
+    ax.legend(fontsize=8)
+    return _save(fig, out_path)
+
+
+def grouped_histogram_figure(groups: dict, meta: dict, out_path) -> str:
+    """分组直方图与 KDE 密度叠加对比。"""
+    names = list(groups.keys())[:8]
+    arrays = [_values_array(groups[name]) for name in names]
+    all_vals = np.concatenate(arrays)
+    lo, hi = float(np.min(all_vals)), float(np.max(all_vals))
+    pad = (hi - lo) * 0.1 if hi > lo else 1.0
+    grid = np.linspace(lo - pad, hi + pad, 240)
+
+    fig, ax = plt.subplots(figsize=(8.0, 4.8))
+    for i, (name, arr) in enumerate(zip(names, arrays)):
+        color = _PALETTE[i % len(_PALETTE)]
+        ax.hist(arr, bins="auto", density=True, alpha=0.25, color=color, edgecolor="white")
+        if arr.size >= 3 and np.ptp(arr) > 0:
+            try:
+                ax.plot(grid, stats.gaussian_kde(arr)(grid), color=color, linewidth=1.8, label=f"{name} (n={arr.size})")
+            except Exception:  # noqa: BLE001
+                ax.axvline(float(np.mean(arr)), color=color, linewidth=1.6, label=f"{name} (n={arr.size})")
+        else:
+            ax.axvline(float(np.mean(arr)), color=color, linewidth=1.6, label=f"{name} (n={arr.size})")
+    ax.set_title(
+        f"分组分布对比 · {meta.get('response_name', 'Y')}（按 {meta.get('factor_name', '分组')}）",
+        fontsize=12,
+    )
+    ax.set_xlabel(meta.get("response_name", "数值"))
+    ax.set_ylabel("密度")
+    ax.legend(fontsize=8)
+    return _save(fig, out_path)
+
+
+def grouped_scatter_figure(x, y, group, meta: dict, out_path) -> str:
+    """支持按分类列着色的散点 + 线性拟合图。"""
+    x = _values_array(x)
+    y = _values_array(y)
+    x_name = meta.get("x_name", "X")
+    y_name = meta.get("y_name", "Y")
+    group_name = meta.get("group_name")
+
+    fig, ax = plt.subplots(figsize=(7.8, 5.0))
+    if group is None:
+        idx = _subsample_indices(x.size, max_points=5000)
+        ax.scatter(x[idx], y[idx], s=32, color=COLOR_MAIN, alpha=0.82, edgecolor="white", linewidth=0.4)
+        if x.size >= 2 and np.ptp(x) > 0:
+            slope, intercept = np.polyfit(x, y, 1)
+            grid = np.linspace(x.min(), x.max(), 100)
+            ax.plot(grid, slope * grid + intercept, color=COLOR_ACCENT, linewidth=1.6, label="线性拟合")
+            ax.legend(fontsize=8)
+        title = f"散点拟合图 · {x_name} vs {y_name}（n={x.size}）"
+    else:
+        labels = np.array([str(v) for v in group], dtype=object)
+        unique_groups = list(dict.fromkeys(labels))[:8]
+        for i, label in enumerate(unique_groups):
+            mask = labels == label
+            gx, gy = x[mask], y[mask]
+            color = _PALETTE[i % len(_PALETTE)]
+            idx = _subsample_indices(gx.size, max_points=1500)
+            ax.scatter(gx[idx], gy[idx], s=30, color=color, alpha=0.8, label=f"{label} (n={gx.size})")
+            if gx.size >= 3 and np.ptp(gx) > 0:
+                slope, intercept = np.polyfit(gx, gy, 1)
+                grid = np.linspace(gx.min(), gx.max(), 60)
+                ax.plot(grid, slope * grid + intercept, color=color, linewidth=1.3, linestyle="--")
+        ax.legend(fontsize=8, title=group_name or "分组")
+        title = f"分组散点拟合图 · {x_name} vs {y_name}（按 {group_name or '分组'}）"
+
+    ax.set_title(title, fontsize=12)
+    ax.set_xlabel(x_name)
+    ax.set_ylabel(y_name)
+    return _save(fig, out_path)
+
+
+def multi_vari_figure(frame, target_name: str, factor_names: list[str], meta: dict, out_path) -> str:
+    """六西格玛多变量图（Multi-Vari）：展示 1~2 个分类层级下的组内极差与均值连线。"""
+    y_vals = pd.to_numeric(frame[target_name], errors="coerce")
+    clean = frame.loc[y_vals.notna()].copy()
+    clean["_y"] = y_vals.loc[y_vals.notna()].astype(float)
+    f1 = factor_names[0]
+    f2 = factor_names[1] if len(factor_names) >= 2 else None
+
+    fig, ax = plt.subplots(figsize=(9.5, 4.8))
+    if f2 is None:
+        levels = list(dict.fromkeys(clean[f1].astype(str)))[:16]
+        xs = np.arange(len(levels))
+        means = []
+        for pos, lvl in enumerate(levels):
+            vals = clean.loc[clean[f1].astype(str) == lvl, "_y"].to_numpy(dtype=float)
+            if vals.size == 0:
+                means.append(np.nan)
+                continue
+            ax.plot([pos, pos], [vals.min(), vals.max()], color=COLOR_FILL, linewidth=4.0, zorder=2)
+            ax.scatter(np.full(min(vals.size, 100), pos), vals[:100], s=18, color=COLOR_MAIN, alpha=0.65, zorder=3)
+            means.append(float(np.mean(vals)))
+        ax.plot(xs, means, marker="D", markersize=6, color=COLOR_ACCENT, linewidth=1.6, zorder=4, label="组均值")
+        ax.set_xticks(xs)
+        ax.set_xticklabels(levels, rotation=20 if len(levels) > 6 else 0)
+        ax.set_xlabel(f1)
+        ax.set_title(f"多变量图（Multi-Vari）· {target_name}（按 {f1}）", fontsize=12)
+    else:
+        l1 = list(dict.fromkeys(clean[f1].astype(str)))[:10]
+        l2 = list(dict.fromkeys(clean[f2].astype(str)))[:6]
+        x_positions = np.arange(len(l1))
+        offsets = np.linspace(-0.28, 0.28, len(l2)) if len(l2) > 1 else np.array([0.0])
+        for j, lvl2 in enumerate(l2):
+            color = _PALETTE[j % len(_PALETTE)]
+            sub_means, sub_xs = [], []
+            for i, lvl1 in enumerate(l1):
+                vals = clean.loc[
+                    (clean[f1].astype(str) == lvl1) & (clean[f2].astype(str) == lvl2), "_y"
+                ].to_numpy(dtype=float)
+                if vals.size == 0:
+                    continue
+                pos = x_positions[i] + offsets[j]
+                ax.plot([pos, pos], [vals.min(), vals.max()], color=color, linewidth=2.5, alpha=0.45)
+                sub_xs.append(pos)
+                sub_means.append(float(np.mean(vals)))
+            if sub_xs:
+                ax.plot(sub_xs, sub_means, marker="o", markersize=5.5, color=color, linewidth=1.6, label=f"{f2}={lvl2}")
+        ax.set_xticks(x_positions)
+        ax.set_xticklabels(l1, rotation=20 if len(l1) > 6 else 0)
+        ax.set_xlabel(f1)
+        ax.set_title(f"多变量图（Multi-Vari）· {target_name}（{f1} × {f2}）", fontsize=12)
+
+    grand = float(clean["_y"].mean())
+    ax.axhline(grand, color="#7f8c8d", linestyle=":", linewidth=1.1, label=f"总均值 = {grand:.5g}")
+    ax.set_ylabel(target_name)
+    ax.legend(fontsize=8, loc="best")
+    return _save(fig, out_path)
+
+
+def correlation_heatmap_figure(corr_df, meta: dict, out_path) -> str:
+    """多数值变量 Pearson 相关性矩阵热力图。"""
+    labels = [str(col) for col in corr_df.columns]
+    matrix = corr_df.to_numpy(dtype=float)
+    size = len(labels)
+    fig_w = max(6.2, 0.85 * size + 2.2)
+    fig_h = max(5.0, 0.72 * size + 1.8)
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h))
+    im = ax.imshow(matrix, cmap="RdBu_r", vmin=-1.0, vmax=1.0, aspect="auto")
+    ax.set_xticks(np.arange(size))
+    ax.set_yticks(np.arange(size))
+    ax.set_xticklabels(labels, rotation=30, ha="right", fontsize=9)
+    ax.set_yticklabels(labels, fontsize=9)
+    for i in range(size):
+        for j in range(size):
+            val = matrix[i, j]
+            if np.isfinite(val):
+                txt_color = "white" if abs(val) > 0.55 else "#1E293B"
+                ax.text(j, i, f"{val:.2f}", ha="center", va="center", color=txt_color, fontsize=8.5)
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Pearson r")
+    ax.set_title(meta.get("title", "数值变量相关性热力图"), fontsize=12)
+    ax.grid(False)
+    return _save(fig, out_path)
+
+
+def screening_pareto_figure(ranking: list[dict], meta: dict, out_path) -> str:
+    """多因子关键原因筛查排序图（按 -log10(P) 展示显著性强度与显著阈值线）。"""
+    alpha = float(meta.get("alpha", 0.05))
+    target_name = meta.get("target_name", "Y")
+    threshold = float(-np.log10(max(alpha, 1e-12)))
+
+    ordered = list(reversed(ranking[:15]))
+    labels = [f"{item['factor']}（{item['method_short']}）" for item in ordered]
+    scores = [float(-np.log10(max(float(item["p_value"]), 1e-15))) for item in ordered]
+    colors = [COLOR_ACCENT if float(item["p_value"]) <= alpha else COLOR_MAIN for item in ordered]
+
+    height = max(3.6, 0.42 * len(ordered) + 1.5)
+    fig, ax = plt.subplots(figsize=(9.2, height))
+    bars = ax.barh(labels, scores, color=colors, height=0.62)
+    ax.axvline(threshold, color=COLOR_ACCENT, linestyle="--", linewidth=1.4, label=f"显著阈值 α={alpha} (-log10 P = {threshold:.2f})")
+    for bar, item, score in zip(bars, ordered, scores):
+        eff = item.get("effect_text") or ""
+        p_txt = _fmt_p(item["p_value"])
+        ax.text(
+            score + 0.08,
+            bar.get_y() + bar.get_height() / 2,
+            f"P={p_txt}  {eff}".strip(),
+            va="center",
+            fontsize=8.2,
+        )
+    ax.set_xlim(0, max(max(scores, default=1.0), threshold) * 1.38 + 0.5)
+    ax.set_xlabel("显著性强度  -log10(P)")
+    ax.set_title(f"多因子关键原因筛查排序 · 目标：{target_name}", fontsize=12)
+    ax.legend(fontsize=8, loc="lower right")
+    ax.grid(axis="y", visible=False)
+    return _save(fig, out_path)
+
+
+def sixpack_figure(values, meta: dict, out_path) -> str:
+    """仿 Minitab Capability Sixpack 六合一过程能力诊断图。"""
+    x = _values_array(values)
+    n = int(x.size)
+    mean = float(np.mean(x))
+    sd_overall = float(np.std(x, ddof=1)) if n >= 2 else 0.0
+    mr = np.abs(np.diff(x)) if n >= 2 else np.array([0.0])
+    mr_bar = float(np.mean(mr))
+    sd_within = mr_bar / 1.128 if mr_bar > 0 else sd_overall
+
+    specs = meta.get("specs") or {}
+    lsl = specs.get("lsl")
+    usl = specs.get("usl")
+    target = specs.get("target")
+    column = meta.get("column", "Y")
+
+    fig, axes = plt.subplots(2, 3, figsize=(14.5, 7.6))
+    fig.suptitle(f"过程能力六合一诊断图（Capability Sixpack）· {column}（n={n}）", fontsize=13, fontweight="bold")
+
+    # 1. I 图（单值控制图）
+    ax = axes[0, 0]
+    idx_i = _subsample_indices(n, max_points=2000)
+    order = np.arange(1, n + 1)
+    ucl_i, lcl_i = mean + 3 * sd_within, mean - 3 * sd_within
+    ax.plot(order[idx_i], x[idx_i], color=COLOR_MAIN, linewidth=1.0, marker="o" if idx_i.size <= 150 else None, markersize=3)
+    ax.axhline(mean, color="#27ae60", linewidth=1.1)
+    ax.axhline(ucl_i, color=COLOR_ACCENT, linestyle="--", linewidth=1.1)
+    ax.axhline(lcl_i, color=COLOR_ACCENT, linestyle="--", linewidth=1.1)
+    out_i = (x > ucl_i) | (x < lcl_i)
+    if np.any(out_i):
+        ax.scatter(order[out_i], x[out_i], color=COLOR_ACCENT, s=36, zorder=4)
+    ax.set_title(f"单值控制图（CL={mean:.4g}）", fontsize=10)
+
+    # 2. MR 图（移动极差图）
+    ax = axes[0, 1]
+    mr_order = np.arange(2, n + 1)
+    idx_mr = _subsample_indices(mr.size, max_points=2000)
+    ucl_mr = 3.267 * mr_bar
+    ax.plot(mr_order[idx_mr], mr[idx_mr], color=COLOR_MAIN, linewidth=1.0, marker="o" if idx_mr.size <= 150 else None, markersize=3)
+    ax.axhline(mr_bar, color="#27ae60", linewidth=1.1)
+    ax.axhline(ucl_mr, color=COLOR_ACCENT, linestyle="--", linewidth=1.1)
+    out_mr = mr > ucl_mr
+    if np.any(out_mr):
+        ax.scatter(mr_order[out_mr], mr[out_mr], color=COLOR_ACCENT, s=36, zorder=4)
+    ax.set_title(f"移动极差图（MR均值={mr_bar:.4g}）", fontsize=10)
+
+    # 3. 最近 25 个观测值
+    ax = axes[0, 2]
+    recent = x[-25:]
+    ax.plot(np.arange(1, recent.size + 1), recent, marker="o", markersize=4, color=COLOR_MAIN, linewidth=1.2)
+    ax.axhline(mean, color="#27ae60", linestyle=":", linewidth=1.1)
+    if lsl is not None:
+        ax.axhline(float(lsl), color=COLOR_ACCENT, linestyle="--", linewidth=1.0)
+    if usl is not None:
+        ax.axhline(float(usl), color=COLOR_ACCENT, linestyle="--", linewidth=1.0)
+    ax.set_title(f"最近 {recent.size} 个观测值", fontsize=10)
+
+    # 4. 能力直方图
+    ax = axes[1, 0]
+    ax.hist(x, bins="auto", density=True, color=COLOR_FILL, edgecolor="white", alpha=0.9)
+    if sd_overall > 0:
+        lo = min([x.min()] + ([float(lsl)] if lsl is not None else []))
+        hi = max([x.max()] + ([float(usl)] if usl is not None else []))
+        grid = np.linspace(lo - sd_overall, hi + sd_overall, 200)
+        ax.plot(grid, stats.norm.pdf(grid, mean, sd_overall), color="#e67e22", linewidth=1.3, label="整体")
+        if sd_within > 0:
+            ax.plot(grid, stats.norm.pdf(grid, mean, sd_within), color=COLOR_MAIN, linestyle="--", linewidth=1.3, label="组内")
+    if lsl is not None:
+        ax.axvline(float(lsl), color=COLOR_ACCENT, linestyle="--", linewidth=1.3, label="规格限")
+    if usl is not None:
+        ax.axvline(float(usl), color=COLOR_ACCENT, linestyle="--", linewidth=1.3)
+    if target is not None:
+        ax.axvline(float(target), color="#27ae60", linestyle=":", linewidth=1.3, label="目标")
+    ax.set_title("能力分布直方图", fontsize=10)
+    ax.legend(fontsize=7.5)
+
+    # 5. 正态 Q-Q 图
+    ax = axes[1, 1]
+    try:
+        (osm, osr), (slope, intercept, _r) = stats.probplot(x, dist="norm")
+        q_idx = _subsample_indices(len(osm), max_points=2000)
+        ax.scatter(osm[q_idx], osr[q_idx], s=18, color=COLOR_MAIN, alpha=0.8)
+        ax.plot(osm, slope * osm + intercept, color=COLOR_ACCENT, linewidth=1.2)
+    except Exception:  # noqa: BLE001
+        pass
+    ax.set_title("正态概率 Q-Q 图", fontsize=10)
+
+    # 6. 能力摘要卡片
+    ax = axes[1, 2]
+    ax.axis("off")
+    cp = cpk = pp = ppk = None
+    ppm_est = 0.0
+    if lsl is not None and usl is not None and sd_within > 0 and sd_overall > 0:
+        cp = (float(usl) - float(lsl)) / (6.0 * sd_within)
+        pp = (float(usl) - float(lsl)) / (6.0 * sd_overall)
+    if sd_within > 0:
+        candidates_w = []
+        if usl is not None:
+            candidates_w.append((float(usl) - mean) / (3.0 * sd_within))
+        if lsl is not None:
+            candidates_w.append((mean - float(lsl)) / (3.0 * sd_within))
+        if candidates_w:
+            cpk = min(candidates_w)
+    if sd_overall > 0:
+        candidates_o = []
+        if usl is not None:
+            candidates_o.append((float(usl) - mean) / (3.0 * sd_overall))
+            ppm_est += float(stats.norm.sf(float(usl), mean, sd_overall)) * 1e6
+        if lsl is not None:
+            candidates_o.append((mean - float(lsl)) / (3.0 * sd_overall))
+            ppm_est += float(stats.norm.cdf(float(lsl), mean, sd_overall)) * 1e6
+        if candidates_o:
+            ppk = min(candidates_o)
+
+    def _f(v):
+        return "—" if v is None else f"{v:.3f}"
+
+    summary_lines = [
+        f"样本量 N = {n}",
+        f"均值 = {mean:.5g}",
+        f"组内 SD = {sd_within:.5g}  |  整体 SD = {sd_overall:.5g}",
+        f"LSL = {lsl if lsl is not None else '—'}   USL = {usl if usl is not None else '—'}",
+        "─" * 28,
+        f"Cp  = {_f(cp)}      Cpk = {_f(cpk)}",
+        f"Pp  = {_f(pp)}      Ppk = {_f(ppk)}",
+        f"预期不良率 ≈ {int(round(ppm_est)):,} PPM",
+        f"超 3σ 控制限点数：{int(out_i.sum())}（I）/ {int(out_mr.sum())}（MR）",
+    ]
+    ax.text(
+        0.06,
+        0.92,
+        "\n".join(summary_lines),
+        transform=ax.transAxes,
+        va="top",
+        fontsize=9.5,
+        family="Microsoft YaHei",
+        bbox=dict(boxstyle="round,pad=0.6", facecolor="#F8FAFC", edgecolor="#CBD5E1"),
+    )
+    ax.set_title("能力摘要（短期 / 长期）", fontsize=10)
     return _save(fig, out_path)

@@ -270,6 +270,36 @@ class TestQtWorkbench(unittest.TestCase):
             dialog.close()
         window.close()
 
+    def test_smart_explore_tab_profiles_and_plans_from_intent(self):
+        window = QtWorkbench()
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "smart.csv"
+            pd.DataFrame(
+                {
+                    "序号": list(range(1, 21)),
+                    "机台": ["M1"] * 10 + ["M2"] * 10,
+                    "温度": [170 + i for i in range(20)],
+                    "厚度": [10.0 + 0.1 * i + (1.5 if i >= 10 else 0.0) for i in range(20)],
+                }
+            ).to_csv(csv_path, index=False, encoding="utf-8-sig")
+
+            window.file_path = str(csv_path)
+            window.load_sheet("CSV")
+            self.assertFalse(window.profile_summary_label.isHidden())
+            self.assertIn("全表体检", window.profile_summary_label.text())
+
+            # 输入自然语言意图并点击智能规划
+            window.intent_edit.setText("看看温度和机台对厚度的影响，规格 9.5~14.5")
+            window.apply_intent_plan()
+            self.assertEqual(window.explore_target_combo.currentData(), 3)  # 厚度
+            self.assertEqual(window.spec_lsl.text(), "9.5")
+            self.assertEqual(window.spec_usl.text(), "14.5")
+            analyses, charts = window._selected_plan_items()
+            self.assertTrue(any(a["id"] == "screen_factors" for a in analyses))
+            self.assertTrue(any(c["id"] == "sixpack" for c in charts))
+            self.assertTrue(window.run_plan_button.isEnabled())
+        window.close()
+
 
 if __name__ == "__main__":
     unittest.main()
