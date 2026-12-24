@@ -25,8 +25,12 @@ import uuid
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
-import pythoncom
-import win32com.client
+try:
+    import pythoncom
+    import win32com.client
+except ImportError:  # 无 pywin32 / 非 Windows 环境允许安全导入，启动桥接时转 BridgeError 触发降级
+    pythoncom = None
+    win32com = None
 
 from config.settings import DEFAULT_VISIBLE, MINITAB_PROGID
 
@@ -252,6 +256,8 @@ class MinitabBridge:
         _MINITAB_LOCK.acquire()
         self._lock_held = True
         try:
+            if pythoncom is None or win32com is None:
+                raise BridgeError("当前环境未安装 pywin32 / Minitab COM 依赖")
             self._initial_pids = list_minitab_pids()
             self.cleanup_stale_auto_saves()
             # COM 是按线程初始化的。CLI 的主线程通常已由 win32com 自动初始化，

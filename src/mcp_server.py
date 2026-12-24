@@ -264,6 +264,7 @@ def screen_factors(
             alpha=float(alpha),
             out_root=_resolve_out_root(out_root),
             interpret=True,
+            header_row=int(header_row),
         )
         if not make_charts:
             result["charts"] = []
@@ -353,6 +354,7 @@ def smart_analyze(
             out_root=_resolve_out_root(out_root),
             interpret=True,
             intent_text=intent,
+            header_row=int(header_row),
         )
         return _ok(
             plan_reasons=plan.get("reasons") or [],

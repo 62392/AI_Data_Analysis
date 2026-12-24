@@ -1392,6 +1392,7 @@ class QtWorkbench(QMainWindow):
             out_root=self.output_root,
             visible=self.show_minitab.isChecked(),
             intent_text=self.intent_edit.text().strip(),
+            header_row=self.header_row,
         )
         worker.signals.finished.connect(self.analysis_finished)
         worker.signals.failed.connect(self.analysis_failed)

@@ -563,6 +563,8 @@ def execute_plan(
     interpret: bool = True,
     bridge: MinitabBridge | None = None,
     intent_text: str = "",
+    header_row: int = 1,
+    engine_mode: str | None = None,
 ) -> dict:
     """统一执行用户勾选的多项分析与自由图表，合并输出一套完整报告。"""
     if not selected_analyses and not selected_charts:
@@ -583,8 +585,6 @@ def execute_plan(
         item.get("kind") == "method" and item.get("engine") == "minitab"
         for item in selected_analyses
     )
-    shared_bridge = bridge
-    bridge_created = False
 
     step_summaries: list[list[Any]] = []
     combined_metrics: dict[str, Any] = {}
@@ -597,6 +597,7 @@ def execute_plan(
     step_advice: list[str] = []
     screening_ranking: list[dict] | None = None
     used_column_names: list[str] = []
+    minitab_engine_label = "Python"
 
     def add_chart_path(path_str: str | None) -> None:
         if not path_str:
@@ -608,6 +609,10 @@ def execute_plan(
 
     total_analyses = len(selected_analyses)
     total_charts = len(selected_charts)
+    selected_chart_ids = {c.get("id") for c in selected_charts}
+    # 当调用方显式勾选独立图表清单时，遵循用户对 screening_pareto 的勾选状态；
+    # 当 selected_charts 为空（如 MCP screen_factors 单独调用）时默认产出筛查图。
+    want_screening_chart = (not selected_charts) or ("screening_pareto" in selected_chart_ids)
     log_progress(
         log,
         "方案",
@@ -615,151 +620,147 @@ def execute_plan(
     )
 
     try:
-        if need_minitab and shared_bridge is None:
-            log_progress(log, "Minitab", "正在启动共享 Minitab COM 会话…")
-            shared_bridge = MinitabBridge(visible=visible)
-            bridge_created = True
+        with core.stats_bridge_session(
+            need_minitab=need_minitab,
+            visible=visible,
+            bridge=bridge,
+            keep_bridge=(bridge is not None),
+            engine_mode=engine_mode,
+        ) as (shared_bridge, minitab_engine_label):
+            single_analysis = len(selected_analyses) == 1
 
-        single_analysis = len(selected_analyses) == 1
+            for step_idx, item in enumerate(selected_analyses, start=1):
+                item_id = item["id"]
+                label = item.get("label") or item_id
+                kind = item.get("kind", "method")
+                cols = list(item.get("columns") or [])
+                for c_idx in cols:
+                    if isinstance(c_idx, int) and 0 <= c_idx < scoped_df.shape[1]:
+                        cname = clean_label(scoped_df.columns[c_idx]) or str(scoped_df.columns[c_idx])
+                        if cname not in used_column_names:
+                            used_column_names.append(cname)
 
-        for step_idx, item in enumerate(selected_analyses, start=1):
-            item_id = item["id"]
-            label = item.get("label") or item_id
-            kind = item.get("kind", "method")
-            cols = list(item.get("columns") or [])
-            for c_idx in cols:
-                if isinstance(c_idx, int) and 0 <= c_idx < scoped_df.shape[1]:
-                    cname = clean_label(scoped_df.columns[c_idx]) or str(scoped_df.columns[c_idx])
-                    if cname not in used_column_names:
-                        used_column_names.append(cname)
-
-            step_t0 = time.perf_counter()
-            step_engine = "Minitab" if item.get("engine") == "minitab" else "Python"
-            log_progress(log, "分析", f"[{step_idx}/{total_analyses}] 正在执行：{label} [{step_engine}]…")
-            try:
-                if kind == "screening":
-                    t_col = cols[0]
-                    f_cols = cols[1:]
-                    payload = screen_factors(
-                        scoped_df,
-                        t_col,
-                        f_cols,
-                        alpha=float(alpha),
-                        chart_dir=chart_dir,
-                        make_charts=True,
-                    )
-                    screening_ranking = payload["ranking"]
-                    engine_label = "Python"
-                else:
-                    spec = get_method(item_id)
-                    named_columns = _align_columns_from_df(
-                        scoped_df,
-                        cols,
-                        spec.column_kinds,
-                        align_rows=spec.align_rows,
-                    )
-                    ctx = {
-                        "alpha": float(alpha),
-                        "chart_dir": chart_dir,
-                        "make_charts": True,
-                        "params": dict(item.get("params") or {}),
-                    }
-                    payload = spec.runner(shared_bridge, named_columns, ctx)
-                    engine_label = "Minitab COM" if spec.engine == "minitab" else "Python"
-
-                step_metrics = payload.get("metrics") or {}
-                step_conclusion = str(payload.get("conclusion") or "")
-                step_summaries.append([label, engine_label, "完成", step_conclusion])
-                step_elapsed = time.perf_counter() - step_t0
-                log_progress(
-                    log,
-                    "分析",
-                    f"[{step_idx}/{total_analyses}] 完成：{label}（耗时 {step_elapsed:.2f}s）",
-                )
-
-                if single_analysis:
-                    combined_metrics.update(step_metrics)
-                else:
-                    # 多步方案下：每个分析步骤生成一个独立指标明细表，主指标汇总关键结论
-                    metric_rows = [[str(k), v] for k, v in step_metrics.items()]
-                    if metric_rows:
-                        combined_tables.append(
-                            {
-                                "title": f"{label} · 统计指标",
-                                "columns": ["指标", "数值"],
-                                "rows": metric_rows,
-                            }
+                step_t0 = time.perf_counter()
+                step_engine = minitab_engine_label if item.get("engine") == "minitab" else "Python"
+                log_progress(log, "分析", f"[{step_idx}/{total_analyses}] 正在执行：{label} [{step_engine}]…")
+                try:
+                    if kind == "screening":
+                        t_col = cols[0]
+                        f_cols = cols[1:]
+                        payload = screen_factors(
+                            scoped_df,
+                            t_col,
+                            f_cols,
+                            alpha=float(alpha),
+                            chart_dir=chart_dir,
+                            make_charts=want_screening_chart,
                         )
+                        screening_ranking = payload["ranking"]
+                        engine_label = "Python"
+                    else:
+                        spec = get_method(item_id)
+                        named_columns = _align_columns_from_df(
+                            scoped_df,
+                            cols,
+                            spec.column_kinds,
+                            align_rows=spec.align_rows,
+                        )
+                        ctx = {
+                            "alpha": float(alpha),
+                            "chart_dir": chart_dir,
+                            "make_charts": True,
+                            "params": dict(item.get("params") or {}),
+                        }
+                        payload = spec.runner(shared_bridge, named_columns, ctx)
+                        engine_label = minitab_engine_label if spec.engine == "minitab" else "Python"
 
-                for table in payload.get("tables") or []:
-                    combined_tables.append(table)
-                for chart in payload.get("charts") or []:
-                    add_chart_path(chart)
-                if step_conclusion:
-                    conclusions.append(f"【{label}】{step_conclusion}")
-                if payload.get("raw"):
-                    raw_chunks.append(f"===== {label} =====\n{payload['raw']}")
+                    step_metrics = payload.get("metrics") or {}
+                    step_conclusion = str(payload.get("conclusion") or "")
+                    step_summaries.append([label, engine_label, "完成", step_conclusion])
+                    step_elapsed = time.perf_counter() - step_t0
+                    log_progress(
+                        log,
+                        "分析",
+                        f"[{step_idx}/{total_analyses}] 完成：{label}（耗时 {step_elapsed:.2f}s）",
+                    )
 
-                if interpret and kind == "method":
-                    sub_res = {
-                        "method": item_id,
-                        "metrics": step_metrics,
-                        "conclusion": step_conclusion,
-                        "alpha": float(alpha),
-                        "input": {
-                            "columns": [str(scoped_df.columns[c]) for c in cols if isinstance(c, int)],
-                            "n": len(scoped_df),
-                        },
-                    }
-                    sub_interp = interpret_module.build_interpretation(sub_res, use_llm=False)
-                    for h in (sub_interp.get("highlights") or [])[:2]:
-                        step_highlights.append(f"[{item_id}] {h}")
-                    for a in (sub_interp.get("advice") or [])[:2]:
-                        if a not in step_advice:
-                            step_advice.append(a)
-                elif interpret and kind == "screening":
-                    step_highlights.append(f"[因子筛查] {step_metrics.get('最关键因子', '—')}")
-                    step_advice.append("优先聚焦显著排序靠前的关键因子做深入回归、分组对比或 DOE 验证。")
+                    if single_analysis:
+                        combined_metrics.update(step_metrics)
+                    else:
+                        # 多步方案下：每个分析步骤生成一个独立指标明细表，主指标汇总关键结论
+                        metric_rows = [[str(k), v] for k, v in step_metrics.items()]
+                        if metric_rows:
+                            combined_tables.append(
+                                {
+                                    "title": f"{label} · 统计指标",
+                                    "columns": ["指标", "数值"],
+                                    "rows": metric_rows,
+                                }
+                            )
 
-            except Exception as exc:  # noqa: BLE001 - 单步失败不影响其余分析与图表
-                log.warning("组合方案步骤「%s」失败：%s", label, exc)
-                step_summaries.append([label, item.get("engine", "—"), "跳过/失败", str(exc)])
-                conclusions.append(f"【{label}】未完成：{exc}")
+                    for table in payload.get("tables") or []:
+                        combined_tables.append(table)
+                    for chart in payload.get("charts") or []:
+                        add_chart_path(chart)
+                    if step_conclusion:
+                        conclusions.append(f"【{label}】{step_conclusion}")
+                    if payload.get("raw"):
+                        raw_chunks.append(f"===== {label} =====\n{payload['raw']}")
 
-        # 执行用户勾选的独立自由图表
-        for chart_idx, chart_spec in enumerate(selected_charts, start=1):
-            chart_id = chart_spec.get("id", "")
-            chart_label = chart_spec.get("label") or chart_id
-            # 若因子筛查已生成 screening_pareto.png，避免重复绘制
-            if chart_id == "screening_pareto" and any(
-                Path(p).stem == "screening_pareto" for p in combined_charts
-            ):
-                log_progress(log, "图表", f"[{chart_idx}/{total_charts}] 复用已生成图表：{chart_label}")
-                continue
-            try:
-                log_progress(log, "图表", f"[{chart_idx}/{total_charts}] 正在生成：{chart_label}…")
-                out_path = render_standalone_chart(
-                    scoped_df,
-                    chart_spec,
-                    chart_dir,
-                    alpha=float(alpha),
-                    screening_ranking=screening_ranking,
-                )
-                if out_path:
-                    add_chart_path(out_path)
-                    log_progress(log, "图表", f"[{chart_idx}/{total_charts}] 已保存：{Path(out_path).name}")
-            except Exception as exc:  # noqa: BLE001
-                log.warning("独立图表「%s」生成失败：%s", chart_label, exc)
+                    if interpret and kind == "method":
+                        sub_res = {
+                            "method": item_id,
+                            "metrics": step_metrics,
+                            "conclusion": step_conclusion,
+                            "alpha": float(alpha),
+                            "input": {
+                                "columns": [str(scoped_df.columns[c]) for c in cols if isinstance(c, int)],
+                                "n": len(scoped_df),
+                            },
+                        }
+                        sub_interp = interpret_module.build_interpretation(sub_res, use_llm=False)
+                        for h in (sub_interp.get("highlights") or [])[:2]:
+                            step_highlights.append(f"[{item_id}] {h}")
+                        for a in (sub_interp.get("advice") or [])[:2]:
+                            if a not in step_advice:
+                                step_advice.append(a)
+                    elif interpret and kind == "screening":
+                        step_highlights.append(f"[因子筛查] {step_metrics.get('最关键因子', '—')}")
+                        step_advice.append("优先聚焦显著排序靠前的关键因子做深入回归、分组对比或 DOE 验证。")
+
+                except Exception as exc:  # noqa: BLE001 - 单步失败不影响其余分析与图表
+                    log.warning("组合方案步骤「%s」失败：%s", label, exc)
+                    step_summaries.append([label, item.get("engine", "—"), "跳过/失败", str(exc)])
+                    conclusions.append(f"【{label}】未完成：{exc}")
+
+            # 执行用户勾选的独立自由图表
+            for chart_idx, chart_spec in enumerate(selected_charts, start=1):
+                chart_id = chart_spec.get("id", "")
+                chart_label = chart_spec.get("label") or chart_id
+                # 若因子筛查已生成 screening_pareto.png，避免重复绘制
+                if chart_id == "screening_pareto" and any(
+                    Path(p).stem == "screening_pareto" for p in combined_charts
+                ):
+                    log_progress(log, "图表", f"[{chart_idx}/{total_charts}] 复用已生成图表：{chart_label}")
+                    continue
+                try:
+                    log_progress(log, "图表", f"[{chart_idx}/{total_charts}] 正在生成：{chart_label}…")
+                    out_path = render_standalone_chart(
+                        scoped_df,
+                        chart_spec,
+                        chart_dir,
+                        alpha=float(alpha),
+                        screening_ranking=screening_ranking,
+                    )
+                    if out_path:
+                        add_chart_path(out_path)
+                        log_progress(log, "图表", f"[{chart_idx}/{total_charts}] 已保存：{Path(out_path).name}")
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("独立图表「%s」生成失败：%s", chart_label, exc)
 
     except Exception:
         shutil.rmtree(run_dir, ignore_errors=True)
         raise
-    finally:
-        if bridge_created and shared_bridge is not None:
-            try:
-                shared_bridge.shutdown()
-            except Exception as exc:  # noqa: BLE001
-                log.warning("关闭共享 Minitab 实例失败：%s", exc)
 
     duration = time.perf_counter() - start_time
 
@@ -795,11 +796,15 @@ def execute_plan(
             },
         )
 
-    engine_desc = (
-        "Minitab COM + Python"
-        if need_minitab and any(a.get("engine") != "minitab" for a in selected_analyses)
-        else ("Minitab COM" if need_minitab else "Python")
-    )
+    has_non_minitab = any(a.get("engine") != "minitab" for a in selected_analyses)
+    if need_minitab:
+        engine_desc = (
+            f"{minitab_engine_label} + Python"
+            if (has_non_minitab and minitab_engine_label != "Python")
+            else minitab_engine_label
+        )
+    else:
+        engine_desc = "Python"
 
     result: dict[str, Any] = {
         "method": method_title,
@@ -808,6 +813,7 @@ def execute_plan(
         "input": {
             "file": str(file),
             "sheet": str(sheet),
+            "header_row": int(header_row),
             "columns": used_column_names or ([target_label] if target_col is not None else []),
             "n": int(len(scoped_df)),
             "row_filters": list(row_filters or []),
@@ -824,35 +830,27 @@ def execute_plan(
         "duration_sec": round(duration, 2),
     }
 
-    if raw_chunks:
-        raw_path = report.save_raw(run_dir, "\n\n".join(raw_chunks))
-        result["raw_log"] = str(raw_path)
-
+    custom_interp = None
     if interpret:
         summary_text = (
             f"本次智能综合分析围绕「{target_label}」执行了 {len(selected_analyses)} 项统计检验、"
             f"生成 {len(combined_charts)} 张图表。"
         )
-        interpretation = {
+        custom_interp = {
             "provider": "rules",
             "summary": summary_text,
             "highlights": step_highlights[:8],
             "advice": step_advice[:6] or ["结合上方图表与汇总表复核关键趋势、离群点与组间差异。"],
             "llm_text": None,
         }
-        if interpret_module._should_use_llm(None):
-            try:
-                interpretation["llm_text"] = interpret_module._llm_interpretation(result)
-                interpretation["provider"] = "llm"
-            except Exception as exc:  # noqa: BLE001
-                log.warning("综合分析 LLM 解读失败，已保留本地汇总：%s", exc)
-        result["interpretation"] = interpretation
 
-    report.save_json(result, run_dir)
-    report.save_markdown(result, run_dir)
-    result["run_dir"] = str(run_dir)
-    result["report_md"] = str(run_dir / "report.md")
-    result["result_json"] = str(run_dir / "result.json")
+    core.finalize_run_result(
+        result,
+        run_dir,
+        raw_text="\n\n".join(raw_chunks) if raw_chunks else None,
+        interpret=interpret,
+        custom_interpretation=custom_interp,
+    )
     log_progress(
         log,
         "完成",

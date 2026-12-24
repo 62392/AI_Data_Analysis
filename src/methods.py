@@ -144,9 +144,10 @@ def run_normality(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> dict:
     p_info, raw = bridge.normality(1)
     alpha = float(ctx.get("alpha", 0.05))
 
+    is_fallback = bool(getattr(bridge, "is_python_fallback", False))
     metrics = {
         "样本量 N": n,
-        "检验方法": "Anderson-Darling（Minitab）",
+        "检验方法": "Anderson-Darling（Python 降级）" if is_fallback else "Anderson-Darling（Minitab）",
         "P 值": p_info["p_text"],
         "显著性水平 α": alpha,
     }

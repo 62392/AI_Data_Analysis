@@ -9,7 +9,9 @@
 """
 from __future__ import annotations
 
+import functools
 import logging
+import threading
 from pathlib import Path
 
 import matplotlib
@@ -38,13 +40,21 @@ COLOR_MAIN = "#2f6f9f"
 COLOR_ACCENT = "#c0392b"
 COLOR_FILL = "#a9c8dd"
 
+# 串行化 matplotlib pyplot 全局状态访问，确保多线程后台出图（Qt / MCP）安全无竞争
+_PLOT_LOCK = threading.RLock()
 
-def _save(fig, out_path) -> str:
+
+def _save(fig, out_path, *, tight_rect=None) -> str:
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=CHART_DPI, bbox_inches="tight")
-    plt.close(fig)
+    try:
+        if tight_rect is not None:
+            fig.tight_layout(rect=tight_rect)
+        else:
+            fig.tight_layout()
+        fig.savefig(out_path, dpi=CHART_DPI, bbox_inches="tight")
+    finally:
+        plt.close(fig)
     return str(out_path)
 
 
@@ -1310,12 +1320,7 @@ def corr_r_p_bar_figure(items: list[dict], meta: dict, out_path) -> str:
         fontsize=8.0,
         color="#64748b",
     )
-    out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.tight_layout(rect=(0.0, 0.035, 1.0, 0.945))
-    fig.savefig(out_path, dpi=CHART_DPI, bbox_inches="tight")
-    plt.close(fig)
-    return str(out_path)
+    return _save(fig, out_path, tight_rect=(0.0, 0.035, 1.0, 0.945))
 
 
 def screening_pareto_figure(ranking: list[dict], meta: dict, out_path) -> str:
@@ -1578,3 +1583,21 @@ def multiple_regression_figures(
         paths.append(_save(fig, out_dir / "multireg_coef_t.png"))
 
     return paths
+
+
+def _wrap_threadsafe(fn):
+    @functools.wraps(fn)
+    def _locked(*args, **kwargs):
+        with _PLOT_LOCK:
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                # 兜底关闭异常路径可能残留的当前 figure，防止后台线程内存泄漏
+                plt.close("all")
+
+    return _locked
+
+
+for _name, _obj in list(globals().items()):
+    if callable(_obj) and (_name.endswith("_figure") or _name.endswith("_figures")):
+        globals()[_name] = _wrap_threadsafe(_obj)

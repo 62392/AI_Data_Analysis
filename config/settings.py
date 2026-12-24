@@ -8,6 +8,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Minitab COM 标识（已验证 Minitab 22.4）
 MINITAB_PROGID = "Mtb.Application"
 DEFAULT_VISIBLE = False
+# 引擎运行模式：auto（默认，Minitab 不可用时自动无缝降级至纯 Python）/ minitab（严格 Minitab）/ python（纯 Python 极速模式）
+DEFAULT_ENGINE_MODE = "auto"
 
 DEFAULT_ALPHA = 0.05
 
@@ -48,6 +50,12 @@ def _load_dotenv(env_path: Path | None = None) -> None:
 
 
 _load_dotenv()
+
+
+def get_engine_mode() -> str:
+    """动态读取当前分析引擎模式：auto / minitab / python。"""
+    raw = os.environ.get("WORKBENCH_ENGINE_MODE", DEFAULT_ENGINE_MODE).strip().lower()
+    return raw if raw in {"auto", "minitab", "python"} else DEFAULT_ENGINE_MODE
 
 
 def get_llm_config() -> dict:

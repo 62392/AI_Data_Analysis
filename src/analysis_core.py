@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
 import math
 import re
@@ -16,12 +17,13 @@ from typing import Sequence
 import numpy as np
 import pandas as pd
 
-from config.settings import DEFAULT_ALPHA, DEFAULT_VISIBLE, REPORTS_DIR
+from config.settings import DEFAULT_ALPHA, DEFAULT_VISIBLE, REPORTS_DIR, get_engine_mode
 from . import interpret as interpret_module
 from . import report
 from .common import clean_label, log_progress, now_iso
 from .methods import METHODS, MethodSpec, get_method
 from .mtb_bridge import BridgeError, MinitabBridge
+from .python_bridge import PythonStatsBridge
 
 log = logging.getLogger(__name__)
 
@@ -463,6 +465,105 @@ def supported_methods() -> list[dict]:
     ]
 
 
+@contextmanager
+def stats_bridge_session(
+    *,
+    need_minitab: bool,
+    visible: bool = DEFAULT_VISIBLE,
+    bridge=None,
+    keep_bridge: bool = False,
+    engine_mode: str | None = None,
+):
+    """统一管理 Minitab COM / 纯 Python 降级桥接会话生命周期。
+
+    Yields ``(active_bridge, engine_label)``：
+    - ``need_minitab=False`` → ``(None, "Python")``
+    - 外部显式传入 ``bridge`` → 复用调用方实例且退出时不关闭
+    - ``engine_mode="python"`` → 直接使用 ``PythonStatsBridge``
+    - ``engine_mode="auto"``（默认）→ 优先启动 Minitab COM，若不可用则自动无缝降级至 ``PythonStatsBridge``
+    - ``engine_mode="minitab"`` → 严格要求 Minitab COM，失败抛 ``AnalysisError``
+    """
+    if not need_minitab:
+        yield None, "Python"
+        return
+
+    if bridge is not None:
+        label = "Python (Fallback)" if getattr(bridge, "is_python_fallback", False) else "Minitab COM"
+        yield bridge, label
+        return
+
+    mode = (engine_mode or get_engine_mode()).strip().lower()
+    active_bridge = None
+    engine_label = "Minitab COM"
+    try:
+        if mode == "python":
+            log_progress(log, "引擎", "已启用纯 Python 模式，使用内置统计内核执行")
+            active_bridge = PythonStatsBridge(reason="configured_python_mode")
+            engine_label = "Python (Fallback)"
+        else:
+            try:
+                log_progress(log, "Minitab", "正在启动 Minitab COM 引擎…")
+                active_bridge = MinitabBridge(visible=visible)
+                engine_label = "Minitab COM"
+            except BridgeError as exc:
+                if mode == "minitab":
+                    raise AnalysisError(str(exc)) from exc
+                log_progress(
+                    log,
+                    "警告",
+                    f"Minitab 不可用（{exc}），已自动无缝降级至纯 Python 统计引擎",
+                    level=logging.WARNING,
+                )
+                active_bridge = PythonStatsBridge(reason=str(exc))
+                engine_label = "Python (Fallback)"
+        yield active_bridge, engine_label
+    finally:
+        if active_bridge is not None and not keep_bridge:
+            try:
+                active_bridge.shutdown()
+            except Exception as exc:  # noqa: BLE001 - 清理失败不应吞掉分析结果
+                log.warning("关闭统计引擎会话失败：%s", exc)
+
+
+def finalize_run_result(
+    result: dict,
+    run_dir: Path,
+    *,
+    raw_text: str | None = None,
+    interpret: bool = True,
+    custom_interpretation: dict | None = None,
+) -> dict:
+    """统一完成原始日志保存、AI 解读生成、JSON/Markdown 报告落盘与路径回填。"""
+    if raw_text:
+        raw_path = report.save_raw(run_dir, raw_text)
+        result["raw_log"] = str(raw_path)
+
+    if interpret:
+        if custom_interpretation is not None:
+            interpretation = dict(custom_interpretation)
+            if interpret_module._should_use_llm(None):
+                try:
+                    interpretation["llm_text"] = interpret_module._llm_interpretation(result)
+                    interpretation["provider"] = "llm"
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("综合分析 LLM 解读失败，已保留本地汇总：%s", exc)
+            result["interpretation"] = interpretation
+        else:
+            log_progress(log, "解读", f"正在生成「{result.get('method', '分析')}」的统计解读与建议…")
+            try:
+                result["interpretation"] = interpret_module.build_interpretation(result)
+            except Exception as exc:  # noqa: BLE001 - 解读失败不影响分析结果
+                log.warning("生成解读失败：%s", exc)
+
+    report.save_json(result, run_dir)
+    report.save_markdown(result, run_dir)
+
+    result["run_dir"] = str(run_dir)
+    result["report_md"] = str(run_dir / "report.md")
+    result["result_json"] = str(run_dir / "result.json")
+    return result
+
+
 def run_analysis(
     file,
     sheet,
@@ -480,6 +581,7 @@ def run_analysis(
     row_filters: list[dict] | None = None,
     dataframe: pd.DataFrame | None = None,
     header_row: int = 1,
+    engine_mode: str | None = None,
 ) -> dict:
     """执行一次完整分析：读数据 → 调用引擎 → 出图 → 生成报告目录。
 
@@ -567,42 +669,35 @@ def run_analysis(
 
     started_at = now_iso()
     start_time = time.perf_counter()
-    engine_bridge = bridge
-    bridge_created = False
-    engine_name = "Minitab COM" if spec.engine == "minitab" else "Python"
     col_summary = "、".join(clean_label(name) or name for name, _ in resolved)
-    log_progress(
-        log,
-        "分析",
-        f"开始执行「{spec.label}」[{engine_name}] · 列：{col_summary}（n={effective_n:,}，α={float(alpha):g}）",
-    )
+    used_engine = "Minitab COM" if spec.engine == "minitab" else "Python"
     try:
-        if spec.engine == "minitab" and engine_bridge is None:
-            log_progress(log, "Minitab", "正在启动 Minitab COM 引擎…")
-            engine_bridge = MinitabBridge(visible=visible)
-            bridge_created = True
-
-        payload = spec.runner(engine_bridge, named_columns, ctx)
+        with stats_bridge_session(
+            need_minitab=(spec.engine == "minitab"),
+            visible=visible,
+            bridge=bridge,
+            keep_bridge=keep_bridge,
+            engine_mode=engine_mode,
+        ) as (engine_bridge, used_engine):
+            log_progress(
+                log,
+                "分析",
+                f"开始执行「{spec.label}」[{used_engine}] · 列：{col_summary}（n={effective_n:,}，α={float(alpha):g}）",
+            )
+            payload = spec.runner(engine_bridge, named_columns, ctx)
     except BridgeError as exc:
         shutil.rmtree(run_dir, ignore_errors=True)
         raise AnalysisError(str(exc)) from exc
     except Exception:
         shutil.rmtree(run_dir, ignore_errors=True)
         raise
-    finally:
-        # Minitab 自动化实例必须显式结束，否则会残留隐藏进程
-        if bridge_created and not keep_bridge:
-            try:
-                engine_bridge.shutdown()
-            except Exception as exc:  # noqa: BLE001 - 清理失败不应吞掉分析结果
-                log.warning("关闭 Minitab 失败：%s", exc)
 
     duration = time.perf_counter() - start_time
 
     result = {
         "method": spec.label,
         "method_description": spec.description,
-        "engine": "Minitab COM" if spec.engine == "minitab" else "Python",
+        "engine": used_engine,
         "input": {
             "file": str(file),
             "sheet": str(sheet) if sheet is not None else "",
@@ -623,23 +718,12 @@ def run_analysis(
         "duration_sec": round(duration, 2),
     }
 
-    if payload.get("raw"):
-        raw_path = report.save_raw(run_dir, payload["raw"])
-        result["raw_log"] = str(raw_path)
-
-    if interpret:
-        log_progress(log, "解读", f"正在生成「{spec.label}」的统计解读与建议…")
-        try:
-            result["interpretation"] = interpret_module.build_interpretation(result)
-        except Exception as exc:  # noqa: BLE001 - 解读失败不影响分析结果
-            log.warning("生成解读失败：%s", exc)
-
-    report.save_json(result, run_dir)
-    report.save_markdown(result, run_dir)
-
-    result["run_dir"] = str(run_dir)
-    result["report_md"] = str(run_dir / "report.md")
-    result["result_json"] = str(run_dir / "result.json")
+    finalize_run_result(
+        result,
+        run_dir,
+        raw_text=payload.get("raw") or None,
+        interpret=interpret,
+    )
 
     log_progress(
         log,
