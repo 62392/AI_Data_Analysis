@@ -27,7 +27,7 @@ from scipy import stats as scipy_stats
 
 from . import charts
 from . import spc
-from .common import fmt_num
+from .common import clean_label, fmt_num
 from .doe_analysis import run_doe_analysis
 
 log = logging.getLogger(__name__)
@@ -51,6 +51,8 @@ class MethodSpec:
     # 可变列数方法的列数范围（n_columns 为 None 时生效）
     min_columns: int = 1
     max_columns: int = 12
+    # 多列方法是否按行成对对齐剔除缺失值（独立双样本检验应设为 False）
+    align_rows: bool = True
 
     def column_requirement(self) -> str:
         """给 CLI / GUI 展示的列数要求。"""
@@ -327,6 +329,237 @@ def run_linear_regression(bridge, columns: Mapping[str, np.ndarray], ctx: dict) 
 
     return {
         "metrics": metrics,
+        "conclusion": conclusion,
+        "charts": chart_paths,
+        "raw": "",
+    }
+
+
+def _compute_vif_values(x_mat: np.ndarray) -> list[float]:
+    """计算多元回归各预测变量的方差膨胀因子 VIF = 1 / (1 - R_j^2)。"""
+    n, p = x_mat.shape
+    if p <= 1:
+        return [1.0] * p
+    vifs: list[float] = []
+    ones = np.ones((n, 1), dtype=float)
+    for j in range(p):
+        xj = x_mat[:, j]
+        others = np.delete(x_mat, j, axis=1)
+        design = np.hstack([ones, others])
+        coef, *_ = np.linalg.lstsq(design, xj, rcond=None)
+        fitted = design @ coef
+        ss_res = float(np.sum((xj - fitted) ** 2))
+        ss_tot = float(np.sum((xj - float(np.mean(xj))) ** 2))
+        if ss_tot <= 1e-15:
+            vifs.append(1.0)
+            continue
+        r2_j = max(0.0, min(1.0, 1.0 - ss_res / ss_tot))
+        if 1.0 - r2_j <= 1e-12:
+            vifs.append(999.9)
+        else:
+            vifs.append(min(999.9, 1.0 / (1.0 - r2_j)))
+    return vifs
+
+
+def run_multiple_regression(bridge, columns: Mapping[str, np.ndarray], ctx: dict) -> dict:
+    """多元线性回归（statsmodels OLS + 标准化系数 Beta + VIF 多重共线性诊断）。
+
+    列约定：前 k 列为自变量 X1..Xk，最后 1 列为因变量 Y。
+    """
+    import statsmodels.api as sm  # 延迟导入
+
+    items = list(columns.items())
+    if len(items) < 3:
+        raise ValueError("多元线性回归至少需要 2 个自变量列和 1 个因变量列（共 ≥ 3 列）")
+
+    x_raw_items = items[:-1]
+    y_raw_name, y_arr = items[-1]
+    y = np.asarray(y_arr, dtype=float)
+    y_disp = clean_label(y_raw_name) or str(y_raw_name)
+    n = int(y.size)
+    if np.ptp(y) == 0:
+        raise ValueError(f"因变量「{y_disp}」为常数列，无法拟合多元回归")
+
+    kept_names: list[str] = []
+    kept_arrays: list[np.ndarray] = []
+    dropped_const: list[str] = []
+    for raw_name, arr in x_raw_items:
+        disp = clean_label(raw_name) or str(raw_name)
+        vec = np.asarray(arr, dtype=float)
+        if vec.size != n:
+            raise ValueError("多元线性回归要求所有自变量与因变量按行对齐后长度一致")
+        if np.ptp(vec) == 0:
+            dropped_const.append(disp)
+            continue
+        kept_names.append(disp)
+        kept_arrays.append(vec)
+
+    p = len(kept_names)
+    if p < 2:
+        raise ValueError(
+            "剔除常数列后有效自变量少于 2 列，无法执行多元线性回归（请改用一元「回归分析」或增加自变量）"
+        )
+    if n <= p + 1:
+        raise ValueError(f"样本量 N={n} 不足，多元线性回归需要 N > 自变量数 + 1（至少 {p + 2} 行）")
+
+    alpha = float(ctx.get("alpha", 0.05))
+    x_mat = np.column_stack(kept_arrays)
+    exog = sm.add_constant(x_mat, has_constant="add")
+    model = sm.OLS(y, exog).fit()
+
+    params = np.asarray(model.params, dtype=float)
+    bse = np.asarray(model.bse, dtype=float)
+    tvalues = np.asarray(model.tvalues, dtype=float)
+    pvalues = np.asarray(model.pvalues, dtype=float)
+
+    r2 = float(model.rsquared) if np.isfinite(model.rsquared) else 0.0
+    adj_r2 = float(model.rsquared_adj) if np.isfinite(model.rsquared_adj) else 0.0
+    f_val = float(model.fvalue) if (model.fvalue is not None and np.isfinite(model.fvalue)) else 0.0
+    f_p = float(model.f_pvalue) if (model.f_pvalue is not None and np.isfinite(model.f_pvalue)) else 1.0
+    resid_se = float(np.sqrt(max(0.0, float(model.mse_resid)))) if np.isfinite(model.mse_resid) else 0.0
+
+    sd_y = float(np.std(y, ddof=1))
+    sd_x = np.std(x_mat, axis=0, ddof=1)
+    vifs = _compute_vif_values(x_mat)
+    max_vif = float(max(vifs)) if vifs else 1.0
+
+    intercept = float(params[0])
+    eq_terms = [f"{fmt_num(intercept, 5)}"]
+    for name, coef in zip(kept_names, params[1:]):
+        sign = "+" if coef >= 0 else "-"
+        eq_terms.append(f"{sign} {fmt_num(abs(float(coef)), 5)}×{name}")
+    equation = f"{y_disp} = " + " ".join(eq_terms)
+
+    def _p_cell(pv: float) -> str:
+        if not np.isfinite(pv):
+            return "—"
+        return "<0.001" if pv < 0.001 else f"{pv:.4f}"
+
+    table_rows: list[list] = [
+        [
+            "截距 (Intercept)",
+            round(intercept, 6),
+            round(float(bse[0]), 6) if np.isfinite(bse[0]) else "—",
+            "—",
+            round(float(tvalues[0]), 4) if np.isfinite(tvalues[0]) else "—",
+            _p_cell(float(pvalues[0])),
+            "—",
+            "显著" if (np.isfinite(pvalues[0]) and float(pvalues[0]) <= alpha) else "不显著",
+        ]
+    ]
+
+    coef_items: list[dict] = []
+    for idx, name in enumerate(kept_names):
+        coef = float(params[idx + 1])
+        se = float(bse[idx + 1]) if np.isfinite(bse[idx + 1]) else float("nan")
+        t_stat = float(tvalues[idx + 1]) if np.isfinite(tvalues[idx + 1]) else 0.0
+        p_val = float(pvalues[idx + 1]) if np.isfinite(pvalues[idx + 1]) else 1.0
+        beta_std = coef * float(sd_x[idx]) / sd_y if sd_y > 0 else 0.0
+        vif_val = float(vifs[idx])
+        is_sig = bool(p_val <= alpha)
+        coef_items.append(
+            {
+                "name": name,
+                "coef": coef,
+                "se": se,
+                "beta": beta_std,
+                "t": t_stat,
+                "p": p_val,
+                "vif": vif_val,
+                "significant": is_sig,
+            }
+        )
+        table_rows.append(
+            [
+                name,
+                round(coef, 6),
+                round(se, 6) if np.isfinite(se) else "—",
+                round(beta_std, 4),
+                round(t_stat, 4),
+                _p_cell(p_val),
+                "≥999" if vif_val >= 999.0 else round(vif_val, 3),
+                "显著" if is_sig else "不显著",
+            ]
+        )
+
+    sig_sorted = sorted(
+        [it for it in coef_items if it["significant"]],
+        key=lambda it: abs(it["t"]),
+        reverse=True,
+    )
+    sig_names = [it["name"] for it in sig_sorted]
+
+    metrics: dict = {
+        "样本量 N": n,
+        "自变量数": p,
+        "回归方程": equation,
+        "R²": round(r2, 6),
+        "调整 R²": round(adj_r2, 6),
+        "F 值": round(f_val, 4),
+        "模型 P 值": f_p,
+        "残差标准误": round(resid_se, 6),
+        "最大 VIF": round(max_vif, 3),
+        "显著因子": sig_names or ["无"],
+    }
+    if dropped_const:
+        metrics["剔除常数列"] = dropped_const
+
+    tables = [
+        {
+            "title": f"多元线性回归系数与共线性诊断表（因变量：{y_disp}，α={alpha}）",
+            "columns": ["项", "系数 Coef", "标准误 SE", "标准化系数 Beta", "t 值", "P 值", "VIF", "显著性"],
+            "rows": table_rows,
+        }
+    ]
+
+    if f_p <= alpha:
+        sig_desc = (
+            f"控制其余变量后，独立显著因子为：{'、'.join(sig_names)}。"
+            if sig_names
+            else "尽管模型整体显著，但单个因子偏回归系数均未达显著（典型多重共线性特征）。"
+        )
+        conclusion = (
+            f"多元回归模型整体显著（F={f_val:.3f}，P={_p_cell(f_p)}），"
+            f"R²={r2:.3f}（调整 R²={adj_r2:.3f}），可联合解释「{y_disp}」约 {r2 * 100:.1f}% 的变异。"
+            f"{sig_desc}"
+        )
+    else:
+        conclusion = (
+            f"多元回归模型整体未达统计显著（F={f_val:.3f}，P={_p_cell(f_p)} > α={alpha}，R²={r2:.3f}），"
+            f"所选 {p} 个自变量对「{y_disp}」缺乏显著联合线性解释力。"
+        )
+    if max_vif >= 10.0:
+        high_vif_cols = "、".join(it["name"] for it in coef_items if it["vif"] >= 10.0)
+        conclusion += f" 注意：{high_vif_cols} 的方差膨胀因子 VIF ≥ 10（最大 {max_vif:.1f}），存在严重多重共线性。"
+    elif max_vif >= 5.0:
+        mid_vif_cols = "、".join(it["name"] for it in coef_items if it["vif"] >= 5.0)
+        conclusion += f" 提示：{mid_vif_cols} 的 VIF ≥ 5（最大 {max_vif:.1f}），存在一定共线性。"
+
+    chart_paths: list[str] = []
+    if ctx.get("make_charts", True):
+        df_resid = max(1, int(round(float(model.df_resid))))
+        t_crit = float(scipy_stats.t.ppf(1.0 - alpha / 2.0, df_resid))
+        chart_paths.extend(
+            charts.multiple_regression_figures(
+                y,
+                np.asarray(model.fittedvalues, dtype=float),
+                coef_items,
+                {
+                    "y_name": y_disp,
+                    "n": n,
+                    "r2": r2,
+                    "adj_r2": adj_r2,
+                    "f_p": f_p,
+                    "alpha": alpha,
+                    "t_crit": t_crit,
+                },
+                Path(ctx["chart_dir"]),
+            )
+        )
+
+    return {
+        "metrics": metrics,
+        "tables": tables,
         "conclusion": conclusion,
         "charts": chart_paths,
         "raw": "",
@@ -1283,6 +1516,17 @@ METHODS: dict[str, MethodSpec] = {
         description="Python（statsmodels OLS）一元线性回归：回归方程、R²、系数显著性，"
         "生成散点+95% 置信带、残差图、残差 Q-Q 图。",
     ),
+    "多元线性回归": MethodSpec(
+        label="多元线性回归",
+        engine="python",
+        n_columns=None,
+        min_columns=3,
+        max_columns=16,
+        runner=run_multiple_regression,
+        column_roles=("自变量 X（多选，2–15 列）", "因变量 Y"),
+        description="Python（statsmodels OLS）多因素线性回归：联合拟合多个自变量 X 对因变量 Y 的偏回归系数、"
+        "标准化系数 Beta 与共线性方差膨胀因子 VIF，识别剔除共线性后的独立显著因子。",
+    ),
     "单样本 t 检验": MethodSpec(
         label="单样本 t 检验",
         engine="python",
@@ -1299,7 +1543,8 @@ METHODS: dict[str, MethodSpec] = {
         n_columns=2,
         runner=run_two_sample_t,
         column_roles=("样本组 A", "样本组 B"),
-        description="Welch 双样本 t 检验（不假设方差齐）：第 1、2 列分别为两组数据，"
+        align_rows=False,
+        description="Welch 双样本 t 检验（不假设方差齐，支持两组样本量不等）：第 1、2 列分别为两组独立数据，"
         "输出均值差、t/P、差值置信区间，生成箱线+散点图。",
     ),
     "配对 t 检验": MethodSpec(
@@ -1327,7 +1572,8 @@ METHODS: dict[str, MethodSpec] = {
         n_columns=2,
         runner=run_mann_whitney,
         column_roles=("样本组 A", "样本组 B"),
-        description="两独立样本非参数检验（不依赖正态假设）：比较两组中位数/分布位置差异，"
+        align_rows=False,
+        description="两独立样本非参数检验（不依赖正态假设，支持两组样本量不等）：比较两组中位数/分布位置差异，"
         "输出 U 统计量、P 值与秩双列相关效应量 r，生成箱线+散点图。",
     ),
     "Kruskal-Wallis 检验": MethodSpec(

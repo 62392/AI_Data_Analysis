@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 from pathlib import Path
@@ -188,7 +189,7 @@ def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    setup_logging()
+    setup_logging(console_level=logging.WARNING if args.json else logging.INFO)
 
     try:
         if args.list_methods:

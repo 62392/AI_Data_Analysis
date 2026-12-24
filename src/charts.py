@@ -1331,7 +1331,8 @@ def screening_pareto_figure(ranking: list[dict], meta: dict, out_path) -> str:
 
     height = max(3.6, 0.42 * len(ordered) + 1.5)
     fig, ax = plt.subplots(figsize=(9.6, height))
-    bars = ax.barh(labels, scores, color=colors, height=0.62)
+    y_pos = np.arange(len(ordered), dtype=float)
+    bars = ax.barh(y_pos, scores, color=colors, height=0.62)
     ax.axvline(threshold, color=COLOR_ACCENT, linestyle="--", linewidth=1.4, label=f"显著阈值 α={alpha} (-log10 P = {threshold:.2f})")
     for bar, item, score in zip(bars, ordered, scores):
         eff = item.get("effect_text") or ""
@@ -1345,6 +1346,8 @@ def screening_pareto_figure(ranking: list[dict], meta: dict, out_path) -> str:
             va="center",
             fontsize=8.2,
         )
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(labels)
     ax.set_xlim(0, max(max(scores, default=1.0), threshold) * 1.46 + 0.6)
     ax.set_xlabel("显著性强度  -log10(P)")
     ax.set_title(f"多因子关键原因筛查排序 · 目标：{target_name}", fontsize=12)
@@ -1493,3 +1496,85 @@ def sixpack_figure(values, meta: dict, out_path) -> str:
     )
     ax.set_title("能力摘要（短期 / 长期）", fontsize=10)
     return _save(fig, out_path)
+
+
+def multiple_regression_figures(
+    y_true,
+    y_pred,
+    coef_items: list[dict],
+    meta: dict,
+    chart_dir,
+) -> list[str]:
+    """多元线性回归诊断双图：实际值 vs 拟合值 + 各因子 t 统计量与共线性 VIF 条形图。"""
+    y_arr = _values_array(y_true)
+    yhat_arr = _values_array(y_pred)
+    n = int(y_arr.size)
+    y_name = clean_label(meta.get("y_name", "Y"))
+    r2 = float(meta.get("r2", 0.0))
+    adj_r2 = float(meta.get("adj_r2", 0.0))
+    f_p = float(meta.get("f_p", 1.0))
+    alpha = float(meta.get("alpha", 0.05))
+    t_crit = float(meta.get("t_crit", 2.0))
+    out_dir = Path(chart_dir)
+    paths: list[str] = []
+
+    # 1) 实际值 vs 拟合值对比图
+    fig, ax = plt.subplots(figsize=(6.8, 5.4))
+    idx = _subsample_indices(n, max_points=3000)
+    ax.scatter(yhat_arr[idx], y_arr[idx], color=COLOR_MAIN, alpha=0.78, edgecolors="white", s=44, zorder=3)
+    lo = float(min(np.min(y_arr), np.min(yhat_arr)))
+    hi = float(max(np.max(y_arr), np.max(yhat_arr)))
+    margin = (hi - lo) * 0.06 if hi > lo else 1.0
+    ax.plot([lo - margin, hi + margin], [lo - margin, hi + margin], color=COLOR_ACCENT, linestyle="--", linewidth=1.4, label="1:1 理想拟合线")
+    ax.set_xlim(lo - margin, hi + margin)
+    ax.set_ylim(lo - margin, hi + margin)
+    ax.set_xlabel(f"模型拟合值  {y_name}")
+    ax.set_ylabel(f"实际观测值  {y_name}")
+    ax.set_title(
+        f"多元回归实际值 vs 拟合值 · {y_name}（n={n}，R²={r2:.3f}，Adj R²={adj_r2:.3f}，P={_fmt_p(f_p)}）",
+        fontsize=11,
+    )
+    ax.legend(fontsize=8.5, loc="upper left")
+    paths.append(_save(fig, out_dir / "multireg_actual_vs_pred.png"))
+
+    # 2) 各因子 t 值与 VIF 诊断条形图（按 |t| 降序）
+    if coef_items:
+        sorted_items = sorted(coef_items, key=lambda it: abs(float(it.get("t", 0.0))), reverse=True)
+        ordered = list(reversed(sorted_items[:20]))
+        labels = [clean_label(it["name"]) for it in ordered]
+        t_vals = np.array([float(it.get("t", 0.0)) for it in ordered], dtype=float)
+        colors = [COLOR_ACCENT if float(it.get("p", 1.0)) <= alpha else COLOR_MAIN for it in ordered]
+
+        height = max(3.8, 0.45 * len(ordered) + 1.6)
+        fig, ax = plt.subplots(figsize=(9.6, height))
+        y_pos = np.arange(len(ordered), dtype=float)
+        ax.barh(y_pos, t_vals, color=colors, height=0.58, zorder=3)
+        ax.axvline(0.0, color="#475569", linewidth=1.0, zorder=4)
+        if np.isfinite(t_crit) and t_crit > 0:
+            ax.axvline(t_crit, color=COLOR_ACCENT, linestyle="--", linewidth=1.2, label=f"显著阈值 ±t = ±{t_crit:.2f} (α={alpha:g})")
+            ax.axvline(-t_crit, color=COLOR_ACCENT, linestyle="--", linewidth=1.2)
+
+        max_abs_t = float(max(np.max(np.abs(t_vals)), t_crit if np.isfinite(t_crit) else 2.0, 1.5))
+        x_lim = max_abs_t * 1.55 + 0.8
+        pad = x_lim * 0.018
+        for yi, it, tv in zip(y_pos, ordered, t_vals):
+            beta_val = float(it.get("beta", 0.0))
+            p_txt = _fmt_p(float(it.get("p", 1.0)))
+            vif_val = float(it.get("vif", 1.0))
+            vif_txt = "≥999" if vif_val >= 999.0 else f"{vif_val:.2f}"
+            note = f"Beta={beta_val:+.3f}  P={p_txt}  VIF={vif_txt}"
+            if tv >= 0:
+                ax.text(tv + pad, yi, note, va="center", ha="left", fontsize=8.0, color="#1e293b")
+            else:
+                ax.text(tv - pad, yi, note, va="center", ha="right", fontsize=8.0, color="#1e293b")
+
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels(labels, fontsize=9.5)
+        ax.set_xlim(-x_lim, x_lim)
+        ax.set_xlabel("偏回归 t 统计量（正/负代表控制其余变量后的独立作用方向）")
+        ax.set_title(f"多元回归因子独立显著性与共线性诊断 · 目标：{y_name}", fontsize=11.5)
+        ax.legend(fontsize=8, loc="lower right")
+        ax.grid(axis="y", visible=False)
+        paths.append(_save(fig, out_dir / "multireg_coef_t.png"))
+
+    return paths

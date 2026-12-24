@@ -474,6 +474,90 @@ class TestCoreExcelIntegration(unittest.TestCase):
             with self.assertRaises(core.AnalysisError):
                 core.read_sheet(csv_file, "CSV", header_row=0)
 
+    def test_independent_two_sample_keeps_unequal_and_disjoint_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # 组 A 有 10 个值（前 10 行），组 B 有 7 个值（后 7 行，与组 A 完全无同行交集！）
+            df = pd.DataFrame(
+                {
+                    "组A": [10.1, 10.2, 9.9, 10.0, 10.3, 10.1, 9.8, 10.2, 10.0, 10.1] + [None] * 7,
+                    "组B": [None] * 10 + [12.5, 12.7, 12.4, 12.8, 12.6, 12.9, 12.5],
+                }
+            )
+            res_t = core.run_analysis(
+                file="disjoint.xlsx",
+                sheet="Sheet1",
+                columns=["组A", "组B"],
+                method="双样本 t 检验",
+                out_root=tmp_path / "reports",
+                make_charts=False,
+                interpret=False,
+                dataframe=df,
+            )
+            self.assertEqual(res_t["metrics"]["组A 样本量"], 10)
+            self.assertEqual(res_t["metrics"]["组B 样本量"], 7)
+            self.assertEqual(res_t["input"]["n"], 17)
+            self.assertLess(res_t["metrics"]["P 值"], 0.001)
+
+            res_mw = core.run_analysis(
+                file="disjoint.xlsx",
+                sheet="Sheet1",
+                columns=["组A", "组B"],
+                method="Mann-Whitney U 检验",
+                out_root=tmp_path / "reports",
+                make_charts=False,
+                interpret=False,
+                dataframe=df,
+            )
+            self.assertEqual(res_mw["metrics"]["组A 样本量"], 10)
+            self.assertEqual(res_mw["metrics"]["组B 样本量"], 7)
+            self.assertLess(res_mw["metrics"]["P 值"], 0.001)
+
+
+class TestMultipleRegression(unittest.TestCase):
+    def test_isolates_true_drivers_from_collinear_proxy_and_computes_vif(self):
+        rng = np.random.default_rng(123)
+        n = 50
+        x1 = rng.normal(7.5, 0.4, size=n)
+        x2 = rng.normal(40.0, 8.0, size=n)
+        # x_proxy 与 x2 高度共线，单变量看与 y 相关，但无独立贡献
+        x_proxy = 2.0 * x2 + rng.normal(0.0, 1.5, size=n)
+        const_col = np.full(n, 0.0034)
+        y = 5.0 + 0.8 * x1 - 0.06 * x2 + rng.normal(0.0, 0.08, size=n)
+
+        df = pd.DataFrame(
+            {
+                "氨气\n流量": x1,
+                "混合器\n速度": x2,
+                "伴随速度": x_proxy,
+                "固定配比": const_col,
+                "CT": y,
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            res = core.run_analysis(
+                file="multireg.xlsx",
+                sheet="data",
+                columns=["氨气\n流量", "混合器\n速度", "伴随速度", "固定配比", "CT"],
+                method="多元线性回归",
+                out_root=Path(tmp) / "reports",
+                make_charts=True,
+                interpret=True,
+                dataframe=df,
+            )
+            self.assertEqual(res["metrics"]["样本量 N"], 50)
+            self.assertEqual(res["metrics"]["自变量数"], 3)
+            self.assertEqual(res["metrics"]["剔除常数列"], ["固定配比"])
+            self.assertGreater(res["metrics"]["R²"], 0.90)
+            self.assertGreater(res["metrics"]["最大 VIF"], 5.0)
+            sig = set(res["metrics"]["显著因子"])
+            self.assertIn("氨气流量", sig)
+            self.assertIn("混合器速度", sig)
+            self.assertNotIn("伴随速度", sig)
+            self.assertEqual(len(res["charts"]), 2)
+            self.assertTrue(all(Path(p).is_file() for p in res["charts"]))
+            self.assertIn("共线性", " ".join(res["interpretation"]["highlights"]))
+
 
 if __name__ == "__main__":
     unittest.main()

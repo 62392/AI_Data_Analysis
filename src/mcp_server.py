@@ -33,19 +33,18 @@ from .export import export_report as _export_report
 log = logging.getLogger(__name__)
 
 SERVER_NAME = "ai-data-analysis-workbench"
-SERVER_VERSION = "2.2.0"
+SERVER_VERSION = "2.3.0"
 
 USAGE_GUIDE = """\
 # AI 数据分析工作台 MCP 使用指南
 
 ## 推荐流程
 1. `list_sheets(file)` 查看工作表。
-2. `list_columns(file, sheet)` 查看列名/序号、有效数值个数和分类列。
-3. `list_methods()` 查看方法、所需列数、参数与默认值。
-4. `run_analysis(...)` 执行分析，返回 metrics、conclusion、tables、charts、
-   interpretation 以及报告路径。
-5. `read_report(run_dir)` 读取中文报告全文；`get_result(run_dir)` 读取结构化 JSON。
-6. `export_report(run_dir, formats=["docx","xlsx","pdf"])` 导出 Word/Excel/PDF。
+2. `profile_data(file, sheet, header_row)` 执行全表体检（列类型、偏态、表头行建议与末尾汇总行预警）。
+3. `smart_analyze(file, intent=..., ...)` 按变量或自然语言意图一键完成智能规划、多方法执行与自由出图；
+   或调用 `list_methods()` + `run_analysis(...)` 执行单一方法（含「多元线性回归」VIF 共线性诊断）。
+4. `read_report(run_dir)` 读取中文报告全文；`get_result(run_dir)` 读取结构化 JSON。
+5. `export_report(run_dir, formats=["docx","xlsx","pdf"])` 导出 Word/Excel/PDF。
 
 ## DOE 流程
 1. `generate_doe_design(...)` 生成设计 Excel（含空白「响应」列）。
@@ -204,6 +203,8 @@ def profile_data(file: str, sheet: str | None = None, header_row: int = 1) -> st
             file=str(path),
             sheet=resolved_sheet or "",
             header_row=int(header_row),
+            suggested_header_row=core.suggest_header_row(df, current_header_row=int(header_row)),
+            summary_row_alert=core.detect_summary_rows(df),
             rows=int(len(df)),
             columns=profiles,
         )
@@ -267,6 +268,97 @@ def screen_factors(
         if not make_charts:
             result["charts"] = []
         return _ok(result=result)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@server.tool(
+    description=(
+        "智能综合分析（与桌面工作台「智能探索」同源）：根据自然语言意图 intent 或指定的 target / factors / group / 规格限，"
+        "自动检测并可选剔除末尾 Excel 汇总行，推荐并执行统计方法（如多因子筛查 + 多元线性回归 VIF 诊断 + 假设检验）与独立图表。"
+    )
+)
+def smart_analyze(
+    file: str,
+    intent: str = "",
+    target: str | int | None = None,
+    factors: list[str | int] | None = None,
+    group: str | int | None = None,
+    lsl: float | None = None,
+    usl: float | None = None,
+    target_value: float | None = None,
+    subgroup: int | None = None,
+    sheet: str | None = None,
+    header_row: int = 1,
+    alpha: float = 0.05,
+    auto_exclude_summary_row: bool = True,
+    allow_minitab: bool = False,
+    out_root: str | None = None,
+) -> str:
+    """变量/意图驱动的智能综合分析入口。"""
+    try:
+        path = _resolve_file(file)
+        resolved_sheet = _first_sheet(path, sheet)
+        df = core.read_sheet(path, resolved_sheet, header_row=int(header_row))
+
+        row_filters: list[dict] = []
+        excluded_summary_alert: dict | None = None
+        summary_alert = core.detect_summary_rows(df)
+        if auto_exclude_summary_row and summary_alert and summary_alert.get("suggested_filter"):
+            row_filters.append(dict(summary_alert["suggested_filter"]))
+            excluded_summary_alert = summary_alert
+        scoped_df = core.apply_row_filters(df, row_filters)
+
+        target_idx = core._resolve_column(scoped_df, target) if target is not None else None
+        factor_indices = [core._resolve_column(scoped_df, c) for c in factors] if factors is not None else None
+        group_idx = core._resolve_column(scoped_df, group) if group is not None else None
+        specs = {
+            k: v
+            for k, v in (
+                ("lsl", lsl),
+                ("usl", usl),
+                ("target", target_value),
+                ("subgroup", subgroup),
+            )
+            if v is not None
+        }
+
+        plan = planner.recommend_plan(
+            scoped_df,
+            target_col=target_idx,
+            factor_cols=factor_indices,
+            group_col=group_idx,
+            intent_text=intent,
+            specs=specs,
+            alpha=float(alpha),
+        )
+        selected_analyses = [
+            item
+            for item in (plan.get("analyses") or [])
+            if item.get("recommended") and (allow_minitab or item.get("engine") != "minitab")
+        ]
+        selected_charts = [item for item in (plan.get("charts") or []) if item.get("recommended")]
+        if not selected_analyses and not selected_charts:
+            raise ValueError("未能从当前参数或意图中匹配到可执行的推荐分析项，请指定 target 或补充 intent 描述")
+
+        result = explorer.execute_plan(
+            df,
+            selected_analyses=selected_analyses,
+            selected_charts=selected_charts,
+            target_col=plan.get("target_col"),
+            file=path,
+            sheet=resolved_sheet or "",
+            alpha=float(alpha),
+            row_filters=row_filters,
+            out_root=_resolve_out_root(out_root),
+            interpret=True,
+            intent_text=intent,
+        )
+        return _ok(
+            plan_reasons=plan.get("reasons") or [],
+            auto_excluded_summary_row=excluded_summary_alert,
+            result=result,
+        )
     except Exception as exc:  # noqa: BLE001
         return _error(exc)
 

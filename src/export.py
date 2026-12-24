@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Sequence
 from xml.sax.saxutils import escape
 
-from .common import format_metric_value
+from .common import format_metric_value, log_progress
 
 log = logging.getLogger(__name__)
 
@@ -88,6 +88,8 @@ _CHART_LABELS = {
     "corr_heatmap": "数值变量相关性热力图",
     "corr_r_p_bar": "各因素相关系数 r & P 值对照图",
     "screening_pareto": "多因子关键原因筛查排序图",
+    "multireg_actual_vs_pred": "多元回归 · 实际值与拟合值对比图",
+    "multireg_coef_t": "多元回归 · 因子 t 值与共线性诊断图",
     "sixpack": "过程能力六合一汇总图（拼接版）",
 }
 
@@ -341,6 +343,7 @@ def export_report(
 
     target_dir = Path(out_dir).expanduser().resolve() if out_dir else run_path
     target_dir.mkdir(parents=True, exist_ok=True)
+    log_progress(log, "导出", f"开始导出报告（格式：{'、'.join(f.upper() for f in selected)}）→ {target_dir}")
 
     exports: dict[str, str] = {}
     for fmt in selected:
@@ -352,9 +355,11 @@ def export_report(
         elif fmt == "pdf":
             export_pdf(model, target)
         exports[fmt] = str(target)
+        log_progress(log, "导出", f"已生成 {fmt.upper()}：{target.name}")
 
     result["exports"] = exports
     _record_exports(run_path, exports)
+    log_progress(log, "完成", f"报告导出完成（共 {len(exports)} 个文件）")
     return exports
 
 

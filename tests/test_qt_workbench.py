@@ -10,13 +10,22 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QRect, Qt
     from PySide6.QtWidgets import QApplication, QDialog
-    from workbench_qt import DesignDialog, QtWorkbench, ScopeDialog
+    from workbench_qt import (
+        DataFramePreviewModel,
+        DesignDialog,
+        ElidedLabel,
+        QtWorkbench,
+        ScopeDialog,
+    )
 except ImportError:  # optional prototype dependency
+    QRect = None
     Qt = None
     QApplication = None
     QDialog = None
+    DataFramePreviewModel = None
+    ElidedLabel = None
     QtWorkbench = None
     ScopeDialog = None
     DesignDialog = None
@@ -396,6 +405,275 @@ class TestQtWorkbench(unittest.TestCase):
             # 清空
             window.clear_selected_factors()
             self.assertEqual(window.factors_count_label.text(), "已选 0 列")
+        window.close()
+
+    def test_initial_window_geometry_centers_at_50_percent_area(self):
+        for avail in (
+            QRect(0, 0, 1920, 1040),
+            QRect(0, 0, 2560, 1400),
+            QRect(100, 40, 1536, 824),
+        ):
+            rect = QtWorkbench.compute_initial_geometry(avail)
+            area_ratio = (rect.width() * rect.height()) / (avail.width() * avail.height())
+            self.assertGreaterEqual(area_ratio, 0.48)
+            self.assertLessEqual(area_ratio, 0.53)
+            self.assertLessEqual(abs(rect.center().x() - avail.center().x()), 1)
+            self.assertLessEqual(abs(rect.center().y() - avail.center().y()), 1)
+            self.assertTrue(avail.contains(rect))
+
+        # 小屏（如 1366×728）下仍完整落在可用区域内且不溢出
+        small = QRect(0, 0, 1366, 728)
+        rect_small = QtWorkbench.compute_initial_geometry(small)
+        self.assertTrue(small.contains(rect_small))
+        self.assertGreaterEqual(rect_small.width(), QtWorkbench.MIN_WINDOW_WIDTH)
+        self.assertGreaterEqual(rect_small.height(), QtWorkbench.MIN_WINDOW_HEIGHT)
+
+    def test_result_fullscreen_toggle_and_restore(self):
+        window = QtWorkbench()
+        window.show()
+        self.app.processEvents()
+        window.analysis_finished(
+            {
+                "method": "多因子关键原因筛查",
+                "engine": "Python",
+                "input": {"n": 54, "row_filters": []},
+                "duration_sec": 0.25,
+                "metrics": {"显著因子数": 3},
+                "tables": [],
+                "conclusion": "测试全屏结果展示",
+                "interpretation": {"provider": "rules", "summary": "解读摘要", "highlights": [], "advice": []},
+                "charts": [],
+                "run_dir": str(Path.cwd()),
+            }
+        )
+        self.assertFalse(window.is_result_fullscreen)
+        self.assertFalse(window.header_frame.isHidden())
+        self.assertFalse(window.preview_box.isHidden())
+
+        window.toggle_result_fullscreen(True)
+        self.app.processEvents()
+        self.assertTrue(window.is_result_fullscreen)
+        self.assertTrue(window.header_frame.isHidden())
+        self.assertTrue(window.source_box.isHidden())
+        self.assertTrue(window.sidebar_frame.isHidden())
+        self.assertTrue(window.plan_box.isHidden())
+        self.assertTrue(window.preview_box.isHidden())
+        self.assertFalse(window.result_box.isHidden())
+        self.assertFalse(window.fs_export_btn.isHidden())
+        self.assertIn("退出全屏", window.result_fullscreen_btn.text())
+
+        window.exit_result_fullscreen()
+        self.app.processEvents()
+        self.assertFalse(window.is_result_fullscreen)
+        self.assertFalse(window.header_frame.isHidden())
+        self.assertFalse(window.source_box.isHidden())
+        self.assertFalse(window.sidebar_frame.isHidden())
+        self.assertFalse(window.plan_box.isHidden())
+        self.assertFalse(window.preview_box.isHidden())
+        self.assertTrue(window.fs_export_btn.isHidden())
+        self.assertIn("全屏查看", window.result_fullscreen_btn.text())
+        window.close()
+
+    def test_fast_preview_model_and_console_log_formatter(self):
+        import logging
+        from src.common import ConsoleProgressFormatter
+
+        model = DataFramePreviewModel()
+        df = pd.DataFrame({"氨气\n流量": [7.5, float("nan")], "机台": ["M1", "M2"]})
+        model.set_dataframe(df)
+        self.assertEqual(model.rowCount(), 2)
+        self.assertEqual(model.columnCount(), 2)
+        self.assertEqual(model.headerData(0, Qt.Orientation.Horizontal), "氨气流量")
+        self.assertEqual(model.data(model.index(0, 0)), "7.5")
+        self.assertEqual(model.data(model.index(1, 0)), "")
+        model.clear()
+        self.assertEqual(model.rowCount(), 0)
+
+        label = ElidedLabel("C:/very/long/path/to/data_file.xlsx")
+        self.assertEqual(label.text(), "C:/very/long/path/to/data_file.xlsx")
+
+        fmt = ConsoleProgressFormatter(use_color=False)
+        rec = logging.LogRecord("workbench.ui", logging.INFO, __file__, 1, "[分析] 开始执行测试", (), None)
+        rec.stage = "分析"
+        line = fmt.format(rec)
+        self.assertIn("| [分析] 开始执行测试", line)
+        self.assertNotIn("[分析] [分析]", line)
+
+        start_bat = Path(__file__).resolve().parents[1] / "start.bat"
+        self.assertTrue(start_bat.is_file())
+        content = start_bat.read_text(encoding="utf-8")
+        self.assertIn("workbench_qt.py", content)
+        self.assertIn("65001", content)
+
+    def test_wheel_event_does_not_alter_dropdown_or_spinbox_selection(self):
+        from PySide6.QtCore import QPoint, QPointF
+        from PySide6.QtGui import QWheelEvent
+
+        window = QtWorkbench()
+        window.explore_target_combo.addItems(["列A", "列B", "列C"])
+        window.explore_target_combo.setCurrentIndex(1)
+        window.header_row_spin.setEnabled(True)
+        window.header_row_spin.setValue(2)
+
+        def _make_wheel_event():
+            return QWheelEvent(
+                QPointF(5, 5),
+                QPointF(5, 5),
+                QPoint(0, 0),
+                QPoint(0, -120),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+
+        ev_combo = _make_wheel_event()
+        QApplication.sendEvent(window.explore_target_combo, ev_combo)
+        self.assertEqual(window.explore_target_combo.currentIndex(), 1)
+        self.assertFalse(ev_combo.isAccepted())
+
+        ev_spin = _make_wheel_event()
+        QApplication.sendEvent(window.header_row_spin, ev_spin)
+        self.assertEqual(window.header_row_spin.value(), 2)
+        self.assertFalse(ev_spin.isAccepted())
+
+        ev_method = _make_wheel_event()
+        orig_method = window.method_combo.currentIndex()
+        QApplication.sendEvent(window.method_combo, ev_method)
+        self.assertEqual(window.method_combo.currentIndex(), orig_method)
+        self.assertFalse(ev_method.isAccepted())
+        window.close()
+
+    def test_summary_row_detection_and_one_click_exclude(self):
+        window = QtWorkbench()
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "with_sum.csv"
+            # 模拟前 10 行正常数据 + 第 11 行末尾未标注“合计”的 SUM 行
+            df = pd.DataFrame(
+                {
+                    "周": [f"W{i}" for i in range(1, 11)] + [None],
+                    "温度": [78.0 + 0.1 * i for i in range(10)] + [784.5],
+                    "流量": [7.2 + 0.05 * i for i in range(10)] + [74.25],
+                    "速度": [9800 - 10 * i for i in range(10)] + [97550],
+                    "CT": [5.8 + 0.02 * i for i in range(10)] + [58.9],
+                }
+            )
+            df.to_csv(csv_path, index=False, encoding="utf-8-sig")
+
+            window.file_path = str(csv_path)
+            window.load_sheet("CSV")
+            self.assertFalse(window.summary_row_banner.isHidden())
+            self.assertIn("第 11 行", window.summary_row_label.text())
+            self.assertEqual(len(window.scope_df), 11)
+
+            # 一键排除后，自动加入“周 非空”筛选，恢复为 10 行且预警条消失
+            window.exclude_detected_summary_row()
+            self.assertEqual(len(window.scope_df), 10)
+            self.assertTrue(window.summary_row_banner.isHidden())
+            self.assertEqual(len(window.row_filters), 1)
+            self.assertEqual(window.row_filters[0]["operator"], "非空")
+        window.close()
+
+    def test_spec_debounce_flushed_before_reading_selected_plan_items(self):
+        window = QtWorkbench()
+        window.df = pd.DataFrame(
+            {
+                "A": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+                "Y": [10.1, 10.2, 10.0, 9.9, 10.1, 10.3, 10.0, 9.8, 10.2, 10.1, 9.9, 10.0],
+            }
+        )
+        window.scope_df = window.df.copy()
+        window.update_scope_view()
+        window.explore_target_combo.setCurrentIndex(1)  # Y
+        window.clear_selected_factors()
+
+        # 修改规格限后不等 120ms 防抖定时器，立即读取所选方案应已包含过程能力分析
+        window.spec_lsl.setText("9.5")
+        window.spec_usl.setText("10.5")
+        analyses, _charts = window._selected_plan_items()
+        self.assertTrue(any(a["id"] == "过程能力分析" for a in analyses))
+        self.assertFalse(window._spec_debounce_timer.isActive())
+        window.close()
+
+    def test_preview_model_handles_numpy_scalars_and_container_cells(self):
+        import numpy as np
+        from src.common import fmt_num, format_metric_value
+
+        model = DataFramePreviewModel()
+        df = pd.DataFrame(
+            {
+                "整数列": pd.Series([1, 2], dtype="int64"),
+                "浮点列": pd.Series([np.float32(1.2345678), np.float32(2.5)], dtype="float32"),
+                "列表列": pd.Series([[1, 2], [3, 4]], dtype="object"),
+            }
+        )
+        model.set_dataframe(df)
+        align_right = int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        align_left = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.assertEqual(model.data(model.index(0, 0), Qt.ItemDataRole.TextAlignmentRole), align_right)
+        self.assertEqual(model.data(model.index(0, 0)), "1")
+        self.assertEqual(model.data(model.index(0, 1)), "1.23457")
+        self.assertEqual(model.data(model.index(0, 2)), "[1, 2]")
+        self.assertEqual(model.data(model.index(0, 2), Qt.ItemDataRole.TextAlignmentRole), align_left)
+
+        self.assertEqual(fmt_num(np.int64(42)), "42")
+        self.assertEqual(format_metric_value(np.float32(1.5)), "1.5")
+
+    def test_summary_row_with_trailing_note_row_detected_and_excluded(self):
+        window = QtWorkbench()
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "sum_with_note.csv"
+            df = pd.DataFrame(
+                {
+                    "周": ["W1", "W2", "W3", "W4", "W5", None, None],
+                    "温度": [10.0, 11.0, 12.0, 10.0, 11.0, 54.0, None],
+                    "流量": [20.0, 22.0, 21.0, 19.0, 20.0, 102.0, None],
+                    "压力": [5.1, 5.2, 5.0, 5.3, 5.1, 25.7, None],
+                    "备注": ["ok", "ok", "ok", "ok", "ok", "", "以上为本月数据"],
+                }
+            )
+            df.to_csv(csv_path, index=False, encoding="utf-8-sig")
+
+            window.file_path = str(csv_path)
+            window.load_sheet("CSV")
+            self.assertFalse(window.summary_row_banner.isHidden())
+            self.assertIn("第 6 行", window.summary_row_label.text())
+
+            window.exclude_detected_summary_row()
+            self.assertEqual(len(window.scope_df), 5)
+            self.assertTrue(window.summary_row_banner.isHidden())
+        window.close()
+
+    def test_classic_tab_supports_generic_variable_column_multiple_regression(self):
+        window = QtWorkbench()
+        window.df = pd.DataFrame(
+            {
+                "序列": list(range(1, 16)),
+                "氨气流量": [7.0 + 0.1 * i for i in range(15)],
+                "混合器速度": [35 + i for i in range(15)],
+                "干燥温度": [78.0 + 0.05 * i for i in range(15)],
+                "CT": [5.5 + 0.06 * i for i in range(15)],
+            }
+        )
+        window.scope_df = window.df.copy()
+        window.file_path = "demo.xlsx"
+        window.sheet = "data"
+        window.update_scope_view()
+
+        window.method_combo.setCurrentText("多元线性回归")
+        self.assertIsNotNone(window.factor_list)
+        self.assertIsNotNone(window.response_combo)
+        # 默认因变量应自动定位到最后一个非序号数值列 CT（索引 4）
+        self.assertEqual(window.response_combo.currentData(), 4)
+        self.assertFalse(window.run_button.isEnabled())
+        self.assertIn("至少选择 2 个", window.validation_label.text())
+
+        # 勾选 2 个自变量（氨气流量、混合器速度）后立即就绪
+        for i in range(window.factor_list.count()):
+            item = window.factor_list.item(i)
+            if item.data(Qt.ItemDataRole.UserRole) in (1, 2):
+                item.setSelected(True)
+        self.assertTrue(window.run_button.isEnabled())
         window.close()
 
 

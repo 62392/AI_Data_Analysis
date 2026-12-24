@@ -28,7 +28,7 @@ from . import charts as charts_module
 from . import interpret as interpret_module
 from . import planner
 from . import report
-from .common import clean_label, fmt_num, now_iso
+from .common import clean_label, fmt_num, log_progress, now_iso
 from .methods import get_method
 from .mtb_bridge import MinitabBridge
 
@@ -227,6 +227,10 @@ def screen_factors(
     if skipped:
         metrics["跳过因子"] = skipped
 
+    summary_alert = core.detect_summary_rows(df)
+    if summary_alert is not None:
+        metrics["数据质量预警"] = summary_alert["reason"]
+
     if sig_items:
         top_names = "、".join(item["factor"] for item in sig_items[:5])
         conclusion = (
@@ -239,6 +243,8 @@ def screen_factors(
             f"在 α={alpha} 下，{len(ranking)} 个候选因子均未表现出对「{target_name}」的统计显著影响"
             f"（最小 P={_p_str(top['p_value'])}，因子「{top['factor']}」），建议检查测量误差、扩大因子变化范围或排查未记录变量。"
         )
+    if summary_alert is not None:
+        conclusion = f"【数据预警】{summary_alert['reason']} " + conclusion
 
     chart_paths: list[str] = []
     if make_charts and chart_dir is not None:
@@ -449,8 +455,13 @@ def render_standalone_chart(
             return None
         num_data = {}
         for i in col_indices:
-            name = str(df.columns[i])
-            num_data[name] = pd.to_numeric(df.iloc[:, i], errors="coerce")
+            base = clean_label(df.columns[i]) or str(df.columns[i])
+            key = base
+            suffix = 2
+            while key in num_data:
+                key = f"{base} #{suffix}"
+                suffix += 1
+            num_data[key] = pd.to_numeric(df.iloc[:, i], errors="coerce")
         corr_df = pd.DataFrame(num_data).corr(method="pearson")
         if corr_df.shape[0] < 2:
             return None
@@ -510,9 +521,13 @@ def render_standalone_chart(
 
 
 def _align_columns_from_df(
-    df: pd.DataFrame, columns: list[int], kinds: tuple[str, ...] = ()
+    df: pd.DataFrame,
+    columns: list[int],
+    kinds: tuple[str, ...] = (),
+    *,
+    align_rows: bool = True,
 ) -> dict[str, np.ndarray]:
-    """按行对齐并提取给方法 runner 的 {列名: np.ndarray}。"""
+    """提取给方法 runner 的 {列名: np.ndarray}，按方法契约决定按行成对或逐列独立剔除缺失值。"""
     resolved = core._extract_columns(
         file="",
         sheet="",
@@ -520,6 +535,7 @@ def _align_columns_from_df(
         kinds=kinds or None,
         filters=None,
         dataframe=df,
+        align_rows=align_rows,
     )
     named: dict[str, np.ndarray] = {}
     for name, values in resolved:
@@ -590,14 +606,23 @@ def execute_plan(
             seen_charts.add(resolved)
             combined_charts.append(str(path_str))
 
+    total_analyses = len(selected_analyses)
+    total_charts = len(selected_charts)
+    log_progress(
+        log,
+        "方案",
+        f"开始执行智能综合方案：{total_analyses} 项统计分析 · {total_charts} 张探索图表（有效样本 {len(scoped_df):,} 行，α={float(alpha):g}）",
+    )
+
     try:
         if need_minitab and shared_bridge is None:
+            log_progress(log, "Minitab", "正在启动共享 Minitab COM 会话…")
             shared_bridge = MinitabBridge(visible=visible)
             bridge_created = True
 
         single_analysis = len(selected_analyses) == 1
 
-        for item in selected_analyses:
+        for step_idx, item in enumerate(selected_analyses, start=1):
             item_id = item["id"]
             label = item.get("label") or item_id
             kind = item.get("kind", "method")
@@ -608,6 +633,9 @@ def execute_plan(
                     if cname not in used_column_names:
                         used_column_names.append(cname)
 
+            step_t0 = time.perf_counter()
+            step_engine = "Minitab" if item.get("engine") == "minitab" else "Python"
+            log_progress(log, "分析", f"[{step_idx}/{total_analyses}] 正在执行：{label} [{step_engine}]…")
             try:
                 if kind == "screening":
                     t_col = cols[0]
@@ -625,7 +653,10 @@ def execute_plan(
                 else:
                     spec = get_method(item_id)
                     named_columns = _align_columns_from_df(
-                        scoped_df, cols, spec.column_kinds
+                        scoped_df,
+                        cols,
+                        spec.column_kinds,
+                        align_rows=spec.align_rows,
                     )
                     ctx = {
                         "alpha": float(alpha),
@@ -639,6 +670,12 @@ def execute_plan(
                 step_metrics = payload.get("metrics") or {}
                 step_conclusion = str(payload.get("conclusion") or "")
                 step_summaries.append([label, engine_label, "完成", step_conclusion])
+                step_elapsed = time.perf_counter() - step_t0
+                log_progress(
+                    log,
+                    "分析",
+                    f"[{step_idx}/{total_analyses}] 完成：{label}（耗时 {step_elapsed:.2f}s）",
+                )
 
                 if single_analysis:
                     combined_metrics.update(step_metrics)
@@ -690,14 +727,17 @@ def execute_plan(
                 conclusions.append(f"【{label}】未完成：{exc}")
 
         # 执行用户勾选的独立自由图表
-        for chart_spec in selected_charts:
+        for chart_idx, chart_spec in enumerate(selected_charts, start=1):
             chart_id = chart_spec.get("id", "")
+            chart_label = chart_spec.get("label") or chart_id
             # 若因子筛查已生成 screening_pareto.png，避免重复绘制
             if chart_id == "screening_pareto" and any(
                 Path(p).stem == "screening_pareto" for p in combined_charts
             ):
+                log_progress(log, "图表", f"[{chart_idx}/{total_charts}] 复用已生成图表：{chart_label}")
                 continue
             try:
+                log_progress(log, "图表", f"[{chart_idx}/{total_charts}] 正在生成：{chart_label}…")
                 out_path = render_standalone_chart(
                     scoped_df,
                     chart_spec,
@@ -705,9 +745,11 @@ def execute_plan(
                     alpha=float(alpha),
                     screening_ranking=screening_ranking,
                 )
-                add_chart_path(out_path)
+                if out_path:
+                    add_chart_path(out_path)
+                    log_progress(log, "图表", f"[{chart_idx}/{total_charts}] 已保存：{Path(out_path).name}")
             except Exception as exc:  # noqa: BLE001
-                log.warning("独立图表「%s」生成失败：%s", chart_spec.get("label", chart_id), exc)
+                log.warning("独立图表「%s」生成失败：%s", chart_label, exc)
 
     except Exception:
         shutil.rmtree(run_dir, ignore_errors=True)
@@ -811,4 +853,9 @@ def execute_plan(
     result["run_dir"] = str(run_dir)
     result["report_md"] = str(run_dir / "report.md")
     result["result_json"] = str(run_dir / "result.json")
+    log_progress(
+        log,
+        "完成",
+        f"综合方案完成（{len(selected_analyses)} 项分析 · {len(combined_charts)} 张图表，总耗时 {duration:.2f}s）→ {run_dir}",
+    )
     return result

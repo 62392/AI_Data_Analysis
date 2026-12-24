@@ -1,22 +1,22 @@
 # -*- coding: utf-8 -*-
-"""PySide6 主桌面工作台；复用现有分析核心与报告流程。"""
+"""PySide6 主桌面工作台控制器；UI 子组件、弹窗、主题与 HTML 渲染已解耦至 ``src/ui/``。"""
 from __future__ import annotations
 
-import html
+import logging
 import math
 import os
 import sys
+import time
 from pathlib import Path
 
 import pandas as pd
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, Signal
-from PySide6.QtGui import QImageReader, QStandardItem, QStandardItemModel
+from PySide6.QtCore import QRect, QThreadPool, QTimer, Qt
+from PySide6.QtGui import QImageReader, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -29,12 +29,11 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSplitter,
-    QProgressBar,
-    QSpinBox,
     QTabWidget,
     QTableView,
     QTextBrowser,
@@ -46,352 +45,43 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from config.settings import REPORTS_DIR  # noqa: E402
+from config.settings import LOGS_DIR, REPORTS_DIR  # noqa: E402
 from src import analysis_core as core  # noqa: E402
 from src import doe_analysis  # noqa: E402
 from src import explorer  # noqa: E402
 from src import planner  # noqa: E402
 from src import report as report_module  # noqa: E402
-from src.common import clean_label, format_metric_value, setup_logging  # noqa: E402
-from src.export import _chart_label, export_report  # noqa: E402
-from src.interpret import format_interpretation_text  # noqa: E402
+from src.common import clean_label, log_progress, setup_logging  # noqa: E402
+from src.export import export_report  # noqa: E402
+from src.ui import (  # noqa: E402
+    STYLE,
+    AnalysisSignals,
+    AnalysisWorker,
+    CallableWorker,
+    DataFramePreviewModel,
+    DesignDialog,
+    DesignWorker,
+    ElidedLabel,
+    ExportDialog,
+    HistoryDialog,
+    NoWheelComboBox,
+    NoWheelSpinBox,
+    ScopeDialog,
+    render_analysis_html,
+    render_doe_html,
+)
 
-
-class AnalysisSignals(QObject):
-    finished = Signal(object)
-    failed = Signal(str)
-
-
-class AnalysisWorker(QRunnable):
-    def __init__(self, kwargs):
-        super().__init__()
-        self.kwargs = kwargs
-        self.signals = AnalysisSignals()
-
-    def run(self):
-        try:
-            self.signals.finished.emit(core.run_analysis(**self.kwargs))
-        except Exception as exc:  # noqa: BLE001
-            self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
-
-
-class ScopeDialog(QDialog):
-    OPS = ("等于", "不等于", "包含", ">", ">=", "<", "<=", "为空", "非空")
-
-    def __init__(self, df: pd.DataFrame, filters: list[dict], parent=None):
-        super().__init__(parent)
-        self.setStyleSheet(STYLE)
-        self.df = df
-        self.filters = []
-        self.rows = []
-        self._preview_timer = QTimer(self)
-        self._preview_timer.setSingleShot(True)
-        self._preview_timer.setInterval(120)
-        self._preview_timer.timeout.connect(self.update_preview)
-        self.setWindowTitle("筛选本次分析的数据范围")
-        self.resize(760, 430)
-        layout = QVBoxLayout(self)
-        intro = QLabel("多个条件按 AND 合并。应用后，预览、分析和报告都会使用这个范围。")
-        intro.setObjectName("muted")
-        layout.addWidget(intro)
-
-        self.rules_layout = QVBoxLayout()
-        layout.addLayout(self.rules_layout)
-        actions = QHBoxLayout()
-        add_button = QPushButton("＋ 添加条件")
-        add_button.clicked.connect(self.add_row)
-        actions.addWidget(add_button)
-        self.preview_label = QLabel()
-        self.preview_label.setObjectName("muted")
-        actions.addWidget(self.preview_label, 1)
-        layout.addLayout(actions)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        self.apply_button = buttons.addButton("应用范围", QDialogButtonBox.ButtonRole.AcceptRole)
-        self.clear_button = buttons.addButton("清除条件", QDialogButtonBox.ButtonRole.ResetRole)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        self.clear_button.clicked.connect(self.clear_rows)
-        layout.addWidget(buttons)
-
-        for rule in filters:
-            self.add_row(rule)
-        self.update_preview()
-
-    def add_row(self, rule=None):
-        wrap = QWidget()
-        row = QHBoxLayout(wrap)
-        row.setContentsMargins(0, 0, 0, 0)
-        column = QComboBox()
-        for index, name in enumerate(self.df.columns):
-            column.addItem(f"{index + 1} · {name}", index)
-        operator = QComboBox()
-        operator.addItems(self.OPS)
-        value = QLineEdit()
-        value.setPlaceholderText("输入筛选值")
-        remove = QPushButton("移除")
-        row.addWidget(column, 3)
-        row.addWidget(operator, 1)
-        row.addWidget(value, 2)
-        row.addWidget(remove)
-        entry = {"widget": wrap, "column": column, "operator": operator, "value": value}
-        self.rows.append(entry)
-        self.rules_layout.addWidget(wrap)
-        if rule:
-            index = int(rule.get("column", 0))
-            column.setCurrentIndex(max(0, min(index, column.count() - 1)))
-            operator.setCurrentText(rule.get("operator", "等于"))
-            value.setText(str(rule.get("value", "")))
-        operator.currentTextChanged.connect(lambda op, field=value: field.setDisabled(op in ("为空", "非空")))
-        remove.clicked.connect(lambda _checked=False, current=entry: self.remove_row(current))
-        value.textChanged.connect(self._schedule_preview)
-        operator.currentTextChanged.connect(self._schedule_preview)
-        column.currentIndexChanged.connect(self._schedule_preview)
-        value.setDisabled(operator.currentText() in ("为空", "非空"))
-
-    def remove_row(self, row):
-        self.rows.remove(row)
-        row["widget"].deleteLater()
-        self.update_preview()
-
-    def clear_rows(self):
-        for row in list(self.rows):
-            self.remove_row(row)
-        self.update_preview()
-
-    def read_filters(self):
-        filters = []
-        for row in self.rows:
-            index = row["column"].currentData()
-            filters.append({
-                "column": index,
-                "column_name": str(self.df.columns[index]),
-                "operator": row["operator"].currentText(),
-                "value": row["value"].text().strip(),
-            })
-        return filters
-
-    def _schedule_preview(self, *_args):
-        self._preview_timer.start()
-
-    def update_preview(self, *_args):
-        try:
-            df = core.apply_row_filters(self.df, self.read_filters())
-            self.preview_label.setText(f"匹配 {len(df):,} / {len(self.df):,} 行")
-            self.preview_label.setStyleSheet("")
-        except core.AnalysisError as exc:
-            self.preview_label.setText(str(exc))
-            self.preview_label.setStyleSheet("color: #B54745")
-
-    def accept(self):
-        try:
-            scoped = core.apply_row_filters(self.df, self.read_filters())
-            if scoped.empty:
-                raise core.AnalysisError("筛选结果为空，请调整条件。")
-            self.filters = self.read_filters()
-        except core.AnalysisError as exc:
-            QMessageBox.warning(self, "筛选条件有误", str(exc))
-            return
-        super().accept()
-
-
-class DesignDialog(QDialog):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setStyleSheet(STYLE)
-        self.setWindowTitle("生成 DOE 试验设计")
-        self.setMinimumWidth(440)
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        form.setVerticalSpacing(12)
-        self.factors = QSpinBox()
-        self.factors.setRange(2, 15)
-        self.factors.setValue(3)
-        form.addRow("因子数", self.factors)
-        runs_wrap = QWidget()
-        runs_layout = QHBoxLayout(runs_wrap)
-        runs_layout.setContentsMargins(0, 0, 0, 0)
-        self.use_runs = QCheckBox("指定运行次数")
-        self.runs = QSpinBox()
-        self.runs.setRange(2, 4096)
-        self.runs.setValue(8)
-        self.runs.setEnabled(False)
-        self.use_runs.toggled.connect(self.runs.setEnabled)
-        runs_layout.addWidget(self.use_runs)
-        runs_layout.addWidget(self.runs)
-        form.addRow("设计大小", runs_wrap)
-        self.replicates = QSpinBox()
-        self.replicates.setRange(1, 50)
-        self.replicates.setValue(1)
-        form.addRow("仿行数", self.replicates)
-        self.center_points = QSpinBox()
-        self.center_points.setRange(0, 50)
-        self.center_points.setValue(0)
-        form.addRow("中心点数", self.center_points)
-        fraction_wrap = QWidget()
-        fraction_layout = QHBoxLayout(fraction_wrap)
-        fraction_layout.setContentsMargins(0, 0, 0, 0)
-        self.use_fraction = QCheckBox("使用部分因子")
-        self.fraction = QSpinBox()
-        self.fraction.setRange(1, 15)
-        self.fraction.setValue(1)
-        self.fraction.setEnabled(False)
-        self.use_fraction.toggled.connect(self.fraction.setEnabled)
-        fraction_layout.addWidget(self.use_fraction)
-        fraction_layout.addWidget(self.fraction)
-        form.addRow("部分因子", fraction_wrap)
-        self.randomize = QCheckBox("随机化运行顺序")
-        self.randomize.setChecked(True)
-        form.addRow("运行顺序", self.randomize)
-        self.seed = QLineEdit()
-        self.seed.setPlaceholderText("留空则使用随机种子")
-        form.addRow("随机种子", self.seed)
-        layout.addLayout(form)
-        layout.addWidget(QLabel("设计生成后会输出可填写响应值的 Excel 运行表。"))
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Ok
-        )
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("生成设计")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-
-    def values(self):
-        seed_text = self.seed.text().strip()
-        return {
-            "factors": self.factors.value(),
-            "runs": self.runs.value() if self.use_runs.isChecked() else None,
-            "replicates": self.replicates.value(),
-            "center_points": self.center_points.value(),
-            "fraction": self.fraction.value() if self.use_fraction.isChecked() else None,
-            "randomize": self.randomize.isChecked(),
-            "randomize_base": int(seed_text) if seed_text else None,
-        }
-
-
-class ExportDialog(QDialog):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setStyleSheet(STYLE)
-        self.setWindowTitle("导出分析报告")
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("选择需要生成的报告格式："))
-        self.formats = {}
-        for key, label in (("docx", "Word 文档 (.docx)"), ("xlsx", "Excel 工作簿 (.xlsx)"), ("pdf", "PDF 文档 (.pdf)")):
-            box = QCheckBox(label)
-            box.setChecked(True)
-            self.formats[key] = box
-            layout.addWidget(box)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Ok)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("开始导出")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-
-    def selected_formats(self):
-        return [key for key, checkbox in self.formats.items() if checkbox.isChecked()]
-
-
-class HistoryDialog(QDialog):
-    """最近分析 / DOE 报告历史列表弹窗，支持直接回看与二次导出。"""
-
-    def __init__(self, runs: list[dict], parent=None):
-        super().__init__(parent)
-        self.setStyleSheet(STYLE)
-        self.setWindowTitle("历史报告")
-        self.resize(760, 440)
-        self.selected_run_dir: str | None = None
-        layout = QVBoxLayout(self)
-
-        intro = QLabel("选择一条历史记录即可在主界面加载结果、查看图表或导出 Word / Excel / PDF。")
-        intro.setObjectName("muted")
-        layout.addWidget(intro)
-
-        self.list_widget = QListWidget()
-        for entry in runs:
-            method = entry.get("method") or "未知记录"
-            stamp = entry.get("finished_at") or entry.get("name") or ""
-            n_val = entry.get("n")
-            n_text = f" · n={n_val}" if n_val is not None else ""
-            conclusion = str(entry.get("conclusion") or "").strip().replace("\n", " ")
-            if len(conclusion) > 64:
-                conclusion = conclusion[:64] + "…"
-            summary_line = f"{method}{n_text}　[{stamp}]"
-            if conclusion:
-                summary_line += f"\n{conclusion}"
-            item = QListWidgetItem(summary_line)
-            item.setData(Qt.ItemDataRole.UserRole, entry.get("run_dir"))
-            self.list_widget.addItem(item)
-        if self.list_widget.count():
-            self.list_widget.setCurrentRow(0)
-        self.list_widget.itemDoubleClicked.connect(lambda _item: self.accept())
-        layout.addWidget(self.list_widget, 1)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        self.load_button = buttons.addButton("查看报告", QDialogButtonBox.ButtonRole.AcceptRole)
-        self.open_dir_button = buttons.addButton("打开目录", QDialogButtonBox.ButtonRole.ActionRole)
-        self.load_button.setEnabled(self.list_widget.count() > 0)
-        self.open_dir_button.setEnabled(self.list_widget.count() > 0)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        self.open_dir_button.clicked.connect(self._open_selected_dir)
-        layout.addWidget(buttons)
-
-    def _current_run_dir(self) -> str | None:
-        item = self.list_widget.currentItem()
-        if item is None:
-            return None
-        return item.data(Qt.ItemDataRole.UserRole)
-
-    def _open_selected_dir(self):
-        run_dir = self._current_run_dir()
-        if run_dir and Path(run_dir).is_dir():
-            os.startfile(run_dir)
-
-    def accept(self):
-        run_dir = self._current_run_dir()
-        if not run_dir:
-            return
-        self.selected_run_dir = run_dir
-        super().accept()
-
-
-class DesignWorker(QRunnable):
-    def __init__(self, kwargs):
-        super().__init__()
-        self.kwargs = kwargs
-        self.signals = AnalysisSignals()
-
-    def run(self):
-        try:
-            from src import doe
-
-            self.signals.finished.emit(doe.create_design(**self.kwargs))
-        except Exception as exc:  # noqa: BLE001
-            self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
-
-
-class CallableWorker(QRunnable):
-    def __init__(self, function, *args, **kwargs):
-        super().__init__()
-        self.function = function
-        self.args = args
-        self.kwargs = kwargs
-        self.signals = AnalysisSignals()
-
-    def run(self):
-        try:
-            self.signals.finished.emit(self.function(*self.args, **self.kwargs))
-        except Exception as exc:  # noqa: BLE001
-            self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
+log = logging.getLogger("workbench.ui")
 
 
 class QtWorkbench(QMainWindow):
+    MIN_WINDOW_WIDTH = 920
+    MIN_WINDOW_HEIGHT = 560
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("AI 数据分析工作台")
-        self.resize(1500, 940)
-        self.setMinimumSize(1120, 740)
+        self.setMinimumSize(self.MIN_WINDOW_WIDTH, self.MIN_WINDOW_HEIGHT)
         self.file_path: str | None = None
         self.sheet: str | None = None
         self.header_row: int = 1
@@ -413,48 +103,140 @@ class QtWorkbench(QMainWindow):
         self.thread_pool = QThreadPool.globalInstance()
         self.active_worker = None
         self.current_step = 0
+        self._initial_positioned = False
+        self.is_result_fullscreen = False
+        self._pre_fs_was_maximized = False
+        self._pre_fs_geometry: QRect | None = None
+        self._pre_fs_main_sizes: list[int] | None = None
+        self._pre_fs_right_sizes: list[int] | None = None
+        self._summary_row_alert: dict | None = None
+        self._image_size_cache: dict[str, tuple[int, int]] = {}
         self._hide_progress_timer = QTimer(self)
         self._hide_progress_timer.setSingleShot(True)
         self._hide_progress_timer.setInterval(1400)
         self._hide_progress_timer.timeout.connect(self._hide_finished_progress)
+        self._spec_debounce_timer = QTimer(self)
+        self._spec_debounce_timer.setSingleShot(True)
+        self._spec_debounce_timer.setInterval(120)
+        self._spec_debounce_timer.timeout.connect(self.refresh_smart_plan)
+        self._resize_render_timer = QTimer(self)
+        self._resize_render_timer.setSingleShot(True)
+        self._resize_render_timer.setInterval(160)
+        self._resize_render_timer.timeout.connect(self._rerender_current_result)
         self._build_ui()
+        self.apply_initial_window_geometry()
+
+    @classmethod
+    def compute_initial_geometry(
+        cls,
+        avail: QRect,
+        *,
+        area_ratio: float = 0.5,
+        min_width: int | None = None,
+        min_height: int | None = None,
+    ) -> QRect:
+        """按屏幕可用区域计算占指定面积比例（默认 50%）且严格居中的初始窗口矩形。"""
+        scale = math.sqrt(max(0.2, min(0.95, float(area_ratio))))
+        avail_w = max(640, int(avail.width()))
+        avail_h = max(480, int(avail.height()))
+        floor_w = cls.MIN_WINDOW_WIDTH if min_width is None else int(min_width)
+        floor_h = cls.MIN_WINDOW_HEIGHT if min_height is None else int(min_height)
+
+        target_w = round(avail_w * scale)
+        target_h = round(avail_h * scale)
+        max_w = max(640, avail_w - 24)
+        max_h = max(480, avail_h - 24)
+        w = min(max_w, max(target_w, min(floor_w, max_w)))
+        h = min(max_h, max(target_h, min(floor_h, max_h)))
+        x = int(avail.x()) + (avail_w - w) // 2
+        y = int(avail.y()) + (avail_h - h) // 2
+        return QRect(x, y, w, h)
+
+    def apply_initial_window_geometry(self, screen=None) -> QRect:
+        """每次启动时自动按当前屏幕分辨率将窗口缩放至 50% 面积并置于屏幕正中央。"""
+        target_screen = screen or self.screen() or QApplication.primaryScreen()
+        avail = (
+            target_screen.availableGeometry()
+            if target_screen is not None
+            else QRect(0, 0, 1920, 1040)
+        )
+        rect = self.compute_initial_geometry(avail)
+        self.resize(rect.width(), rect.height())
+        self.move(rect.x(), rect.y())
+        self._apply_responsive_splitter_sizes(rect.width(), rect.height())
+        return rect
+
+    def _apply_responsive_splitter_sizes(self, width: int, height: int) -> None:
+        if hasattr(self, "main_splitter"):
+            side_w = max(168, min(210, int(width * 0.15)))
+            plan_w = max(330, min(440, int(width * 0.31)))
+            right_w = max(360, width - side_w - plan_w - 40)
+            self.main_splitter.setSizes([side_w, plan_w, right_w])
+        if hasattr(self, "right_splitter"):
+            preview_h = max(190, int(height * 0.40))
+            result_h = max(240, int(height * 0.54))
+            self.right_splitter.setSizes([preview_h, result_h])
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        if not self._initial_positioned:
+            self._initial_positioned = True
+            target_screen = self.screen() or QApplication.primaryScreen()
+            if target_screen is not None:
+                avail = target_screen.availableGeometry()
+                frame = self.frameGeometry()
+                frame.moveCenter(avail.center())
+                clamped_x = max(avail.x(), min(frame.x(), avail.right() - frame.width() + 1))
+                clamped_y = max(avail.y(), min(frame.y(), avail.bottom() - frame.height() + 1))
+                self.move(clamped_x, clamped_y)
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        if self.last_result is not None:
+            self._resize_render_timer.start()
 
     def _build_ui(self):
         root = QWidget()
         root.setObjectName("appRoot")
         self.setCentralWidget(root)
         page = QVBoxLayout(root)
-        page.setContentsMargins(22, 18, 22, 16)
-        page.setSpacing(14)
+        page.setContentsMargins(14, 12, 14, 12)
+        page.setSpacing(10)
+        self.page_layout = page
 
         header = QFrame()
         header.setObjectName("header")
+        self.header_frame = header
         hbox = QHBoxLayout(header)
-        hbox.setContentsMargins(22, 16, 22, 16)
+        hbox.setContentsMargins(18, 10, 18, 10)
         title_block = QVBoxLayout()
+        title_block.setSpacing(2)
         title = QLabel("AI 数据分析工作台")
         title.setObjectName("appTitle")
-        subtitle = QLabel("定义数据范围 · 指定变量角色 · 复核分析结果")
+        subtitle = QLabel("智能体检 · 变量规划 · 统计分析与可视化解读")
         subtitle.setObjectName("appSubtitle")
         title_block.addWidget(title)
         title_block.addWidget(subtitle)
         hbox.addLayout(title_block, 1)
-        self.status_label = QLabel("选择数据文件开始")
+        self.status_label = ElidedLabel("选择数据文件开始", elide_mode=Qt.TextElideMode.ElideRight)
         self.status_label.setObjectName("headerStatus")
-        hbox.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.status_label.setMinimumWidth(220)
+        self.status_label.setMaximumWidth(460)
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        hbox.addWidget(self.status_label, 1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         page.addWidget(header)
 
         source = QGroupBox("数据源与分析范围")
+        self.source_box = source
         source_box = QVBoxLayout(source)
-        source_box.setContentsMargins(16, 16, 16, 12)
-        source_box.setSpacing(10)
+        source_box.setContentsMargins(14, 14, 14, 10)
+        source_box.setSpacing(8)
 
         row_file = QHBoxLayout()
-        row_file.setSpacing(10)
-        self.file_label = QLabel("尚未选择数据文件（Excel / CSV）")
+        row_file.setSpacing(8)
+        self.file_label = ElidedLabel("尚未选择数据文件（Excel / CSV）")
         self.file_label.setObjectName("muted")
-        self.file_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.file_label.setMinimumWidth(160)
+        self.file_label.setMinimumWidth(140)
         browse = QPushButton("浏览文件")
         self.browse_button = browse
         browse.setObjectName("secondaryButton")
@@ -475,41 +257,42 @@ class QtWorkbench(QMainWindow):
         source_box.addLayout(row_file)
 
         row_scope = QHBoxLayout()
-        row_scope.setSpacing(10)
-        self.sheet_combo = QComboBox()
-        self.sheet_combo.setMinimumWidth(145)
-        self.sheet_combo.setMaximumWidth(200)
+        row_scope.setSpacing(8)
+        self.sheet_combo = NoWheelComboBox()
+        self.sheet_combo.setMinimumWidth(115)
+        self.sheet_combo.setMaximumWidth(180)
         self.sheet_combo.currentTextChanged.connect(self.load_sheet_async)
-        self.header_row_spin = QSpinBox()
+        self.header_row_spin = NoWheelSpinBox()
         self.header_row_spin.setRange(1, 50)
         self.header_row_spin.setValue(1)
         self.header_row_spin.setPrefix("第 ")
         self.header_row_spin.setSuffix(" 行")
-        self.header_row_spin.setMinimumHeight(32)
-        self.header_row_spin.setMinimumWidth(88)
+        self.header_row_spin.setMinimumHeight(30)
+        self.header_row_spin.setMinimumWidth(82)
         self.header_row_spin.setEnabled(False)
         self.header_row_spin.setToolTip("指定列名所在行号（Excel 带合并大标题行时可改为第 2 行或更高）")
         self.header_row_spin.valueChanged.connect(self._on_header_row_changed)
-        self.scope_button = QPushButton("筛选数据范围")
+        self.scope_button = QPushButton("筛选范围")
+        self.scope_button.setToolTip("按列条件筛选本次参与分析的数据行")
         self.scope_button.setEnabled(False)
         self.scope_button.clicked.connect(self.open_scope)
         self.scope_summary = QLabel("全表数据")
         self.scope_summary.setObjectName("muted")
-        self.output_dir_label = QLabel(str(self.output_root))
+        self.output_dir_label = ElidedLabel(str(self.output_root))
         self.output_dir_label.setObjectName("muted")
         self.output_dir_label.setToolTip(str(self.output_root))
-        self.output_dir_label.setMinimumWidth(120)
-        self.output_dir_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.choose_output_button = QPushButton("选择输出目录")
+        self.output_dir_label.setMinimumWidth(100)
+        self.choose_output_button = QPushButton("输出目录")
+        self.choose_output_button.setToolTip("选择分析报告与图表的保存根目录")
         self.choose_output_button.clicked.connect(self.choose_output_dir)
         row_scope.addWidget(QLabel("工作表"))
         row_scope.addWidget(self.sheet_combo)
-        row_scope.addWidget(QLabel("表头行"))
+        row_scope.addWidget(QLabel("表头"))
         row_scope.addWidget(self.header_row_spin)
         row_scope.addWidget(self.scope_button)
         row_scope.addWidget(self.scope_summary)
-        row_scope.addSpacing(12)
-        row_scope.addWidget(QLabel("输出目录"))
+        row_scope.addSpacing(8)
+        row_scope.addWidget(QLabel("输出"))
         row_scope.addWidget(self.output_dir_label, 1)
         row_scope.addWidget(self.choose_output_button)
         source_box.addLayout(row_scope)
@@ -517,13 +300,15 @@ class QtWorkbench(QMainWindow):
 
         split = QSplitter(Qt.Orientation.Horizontal)
         split.setChildrenCollapsible(False)
+        self.main_splitter = split
 
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setMinimumWidth(205)
-        sidebar.setMaximumWidth(245)
+        sidebar.setMinimumWidth(168)
+        sidebar.setMaximumWidth(220)
+        self.sidebar_frame = sidebar
         side_layout = QVBoxLayout(sidebar)
-        side_layout.setContentsMargins(14, 18, 14, 14)
+        side_layout.setContentsMargins(12, 14, 12, 12)
         side_layout.setSpacing(8)
         workflow_title = QLabel("工作流程")
         workflow_title.setObjectName("sideTitle")
@@ -535,11 +320,11 @@ class QtWorkbench(QMainWindow):
         self.step_progress.setValue(0)
         self.step_progress.setTextVisible(False)
         self.step_progress.setInvertedAppearance(True)
-        self.step_progress.setFixedSize(10, 220)
+        self.step_progress.setFixedSize(10, 196)
         self.step_progress.setObjectName("sideProgress")
         step_row.addWidget(self.step_progress, 0)
         step_labels = QVBoxLayout()
-        step_labels.setSpacing(12)
+        step_labels.setSpacing(8)
         self._step_buttons = []
         steps = (
             ("01  选择数据", self._focus_data),
@@ -551,9 +336,9 @@ class QtWorkbench(QMainWindow):
             button = QPushButton(text)
             button.setObjectName("stepButton")
             button.setCheckable(True)
-            button.setMinimumHeight(40)
+            button.setMinimumHeight(36)
             button.setAccessibleName(text)
-            description = ("选择 Excel 文件与工作表", "查看预览并设置行筛选条件", "选择分析方法和变量角色", "查看结果并导出报告")[index - 1]
+            description = ("选择 Excel / CSV 文件与工作表", "查看预览并设置行筛选条件", "选择分析方法和变量角色", "查看结果并导出报告")[index - 1]
             button.setAccessibleDescription(description)
             button.setToolTip(description)
             button.clicked.connect(lambda _checked=False, step=index, action=callback: self._navigate_step(step, action))
@@ -564,10 +349,10 @@ class QtWorkbench(QMainWindow):
         self.step_status_label = QLabel()
         self.step_status_label.setObjectName("stepStatus")
         self.step_status_label.setWordWrap(True)
-        self.step_status_label.setMinimumHeight(74)
+        self.step_status_label.setMinimumHeight(64)
         side_layout.addWidget(self.step_status_label)
-        side_layout.addSpacing(16)
-        sidebar_note = QLabel("范围、变量和分析参数会随结果一起记录，方便复核与复现。")
+        side_layout.addSpacing(8)
+        sidebar_note = QLabel("范围、变量与参数会随报告自动留痕，便于复现。")
         sidebar_note.setObjectName("muted")
         sidebar_note.setWordWrap(True)
         side_layout.addWidget(sidebar_note)
@@ -579,11 +364,12 @@ class QtWorkbench(QMainWindow):
         split.addWidget(sidebar)
 
         plan = QGroupBox("分析方案")
-        plan.setMinimumWidth(400)
-        plan.setMaximumWidth(540)
+        plan.setMinimumWidth(330)
+        plan.setMaximumWidth(520)
+        self.plan_box = plan
         plan_layout = QVBoxLayout(plan)
-        plan_layout.setContentsMargins(14, 18, 14, 14)
-        plan_layout.setSpacing(10)
+        plan_layout.setContentsMargins(12, 16, 12, 12)
+        plan_layout.setSpacing(8)
 
         self.mode_tabs = QTabWidget()
 
@@ -623,7 +409,7 @@ class QtWorkbench(QMainWindow):
         var_form = QFormLayout()
         var_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
         var_form.setVerticalSpacing(6)
-        self.explore_target_combo = QComboBox()
+        self.explore_target_combo = NoWheelComboBox()
         self.explore_target_combo.setMinimumHeight(34)
         self.explore_target_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.explore_target_combo.setMinimumContentsLength(10)
@@ -673,7 +459,7 @@ class QtWorkbench(QMainWindow):
         factors_layout.addWidget(self.explore_factors_list)
         var_form.addRow("候选因子 / X（可多选，支持数值与分类列）", factors_box)
 
-        self.explore_group_combo = QComboBox()
+        self.explore_group_combo = NoWheelComboBox()
         self.explore_group_combo.setMinimumHeight(34)
         self.explore_group_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.explore_group_combo.setMinimumContentsLength(10)
@@ -695,7 +481,7 @@ class QtWorkbench(QMainWindow):
         for field in (self.spec_lsl, self.spec_usl, self.spec_target, self.spec_subgroup):
             field.setMinimumHeight(32)
             field.setMinimumWidth(60)
-            field.textChanged.connect(self._on_explore_vars_changed)
+            field.textChanged.connect(self._on_spec_text_changed)
         spec_grid.addWidget(self.spec_lsl, 0, 0)
         spec_grid.addWidget(self.spec_usl, 0, 1)
         spec_grid.addWidget(self.spec_target, 1, 0)
@@ -755,7 +541,7 @@ class QtWorkbench(QMainWindow):
 
         form = QFormLayout()
         form.setVerticalSpacing(10)
-        self.method_combo = QComboBox()
+        self.method_combo = NoWheelComboBox()
         self.method_combo.setMinimumHeight(34)
         self.method_combo.addItems(list(core.METHODS.keys()))
         self.method_combo.currentTextChanged.connect(self.method_changed)
@@ -822,36 +608,96 @@ class QtWorkbench(QMainWindow):
         split.addWidget(plan)
 
         right = QSplitter(Qt.Orientation.Vertical)
+        right.setChildrenCollapsible(False)
+        self.right_splitter = right
+
         preview_box = QGroupBox("当前范围预览与数据体检")
+        self.preview_box = preview_box
         preview_layout = QVBoxLayout(preview_box)
+        preview_layout.setContentsMargins(12, 14, 12, 10)
+        preview_layout.setSpacing(6)
         self.preview_label = QLabel("选择文件后显示数据预览")
         self.preview_label.setObjectName("muted")
+        self.preview_label.setWordWrap(True)
         preview_layout.addWidget(self.preview_label)
         self.profile_summary_label = QLabel("")
         self.profile_summary_label.setObjectName("sideInfo")
         self.profile_summary_label.setWordWrap(True)
         self.profile_summary_label.setVisible(False)
         preview_layout.addWidget(self.profile_summary_label)
+
+        self.summary_row_banner = QFrame()
+        self.summary_row_banner.setObjectName("warningBanner")
+        self.summary_row_banner.setVisible(False)
+        banner_row = QHBoxLayout(self.summary_row_banner)
+        banner_row.setContentsMargins(9, 6, 9, 6)
+        banner_row.setSpacing(8)
+        self.summary_row_label = QLabel("")
+        self.summary_row_label.setObjectName("warningText")
+        self.summary_row_label.setWordWrap(True)
+        banner_row.addWidget(self.summary_row_label, 1)
+        self.exclude_summary_row_btn = QPushButton("一键排除汇总行")
+        self.exclude_summary_row_btn.setObjectName("miniButton")
+        self.exclude_summary_row_btn.clicked.connect(self.exclude_detected_summary_row)
+        banner_row.addWidget(self.exclude_summary_row_btn, 0)
+        preview_layout.addWidget(self.summary_row_banner)
         self.table = QTableView()
         self.table.setAlternatingRowColors(True)
         self.table.setSortingEnabled(False)
+        self.table.verticalHeader().setDefaultSectionSize(26)
         self.table.horizontalHeader().setStretchLastSection(True)
-        self.table_model = QStandardItemModel(self)
+        self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.table_model = DataFramePreviewModel(self)
         self.table.setModel(self.table_model)
-        preview_layout.addWidget(self.table)
+        preview_layout.addWidget(self.table, 1)
         right.addWidget(preview_box)
 
         result_box = QGroupBox("分析结果与解读")
+        self.result_box = result_box
         result_layout = QVBoxLayout(result_box)
+        result_layout.setContentsMargins(12, 14, 12, 10)
+        result_layout.setSpacing(8)
+
+        result_toolbar = QHBoxLayout()
+        result_toolbar.setContentsMargins(0, 0, 0, 0)
+        result_toolbar.setSpacing(6)
+        self.result_meta_label = ElidedLabel("尚未生成分析结果", elide_mode=Qt.TextElideMode.ElideRight)
+        self.result_meta_label.setObjectName("muted")
+        result_toolbar.addWidget(self.result_meta_label, 1)
+
+        self.fs_open_report_btn = QPushButton("打开目录")
+        self.fs_open_report_btn.setObjectName("miniButton")
+        self.fs_open_report_btn.setVisible(False)
+        self.fs_open_report_btn.setEnabled(False)
+        self.fs_open_report_btn.clicked.connect(self.open_report_dir)
+        result_toolbar.addWidget(self.fs_open_report_btn)
+
+        self.fs_export_btn = QPushButton("导出报告")
+        self.fs_export_btn.setObjectName("miniButton")
+        self.fs_export_btn.setVisible(False)
+        self.fs_export_btn.setEnabled(False)
+        self.fs_export_btn.clicked.connect(self.export_all)
+        result_toolbar.addWidget(self.fs_export_btn)
+
+        self.result_fullscreen_btn = QPushButton("⛶ 全屏查看")
+        self.result_fullscreen_btn.setObjectName("miniButton")
+        self.result_fullscreen_btn.setToolTip("全屏查看「分析结果与解读」与高清图表（快捷键 F11，按 Esc 退出）")
+        self.result_fullscreen_btn.clicked.connect(lambda: self.toggle_result_fullscreen())
+        result_toolbar.addWidget(self.result_fullscreen_btn)
+        result_layout.addLayout(result_toolbar)
+
         self.result_view = QTextBrowser()
         self.result_view.setOpenExternalLinks(True)
-        self.result_view.setPlaceholderText("运行分析后，统计结果、结论和 AI 解读会显示在这里。")
-        result_layout.addWidget(self.result_view)
+        self.result_view.setPlaceholderText("运行分析后，统计结果、结论和 AI 解读会显示在这里。可点击右上角「全屏查看」放大浏览。")
+        result_layout.addWidget(self.result_view, 1)
         right.addWidget(result_box)
-        right.setSizes([430, 360])
         split.addWidget(right)
-        split.setSizes([195, 440, 860])
         page.addWidget(split, 1)
+
+        self._fs_toggle_shortcut = QShortcut(QKeySequence("F11"), self)
+        self._fs_toggle_shortcut.activated.connect(lambda: self.toggle_result_fullscreen())
+        self._fs_exit_shortcut = QShortcut(QKeySequence("Escape"), self)
+        self._fs_exit_shortcut.activated.connect(self.exit_result_fullscreen)
 
         self.setStyleSheet(STYLE)
         for button in self.findChildren(QPushButton):
@@ -859,6 +705,91 @@ class QtWorkbench(QMainWindow):
         self.method_changed(self.method_combo.currentText())
         self._configuration_changed()
         self._update_stepper(0)
+
+    def toggle_result_fullscreen(self, enabled: bool | None = None) -> bool:
+        """切换「分析结果与解读」面板全屏化视图，方便清晰浏览大图表与明细表。"""
+        target_state = (not self.is_result_fullscreen) if enabled is None else bool(enabled)
+        if target_state == self.is_result_fullscreen:
+            return self.is_result_fullscreen
+
+        if target_state:
+            self._pre_fs_was_maximized = self.isMaximized()
+            self._pre_fs_geometry = self.normalGeometry() if self.isMaximized() else self.geometry()
+            self._pre_fs_main_sizes = list(self.main_splitter.sizes())
+            self._pre_fs_right_sizes = list(self.right_splitter.sizes())
+
+            for widget in (
+                self.header_frame,
+                self.source_box,
+                self.sidebar_frame,
+                self.plan_box,
+                self.preview_box,
+            ):
+                widget.setVisible(False)
+            self.page_layout.setContentsMargins(10, 10, 10, 10)
+            self.fs_open_report_btn.setVisible(True)
+            self.fs_export_btn.setVisible(True)
+            self.fs_open_report_btn.setEnabled(self.open_report_button.isEnabled())
+            self.fs_export_btn.setEnabled(self.export_button.isEnabled())
+            self.result_fullscreen_btn.setText("✕ 退出全屏 (Esc)")
+            self.result_fullscreen_btn.setObjectName("miniAccentButton")
+            self.result_fullscreen_btn.style().unpolish(self.result_fullscreen_btn)
+            self.result_fullscreen_btn.style().polish(self.result_fullscreen_btn)
+            self.is_result_fullscreen = True
+            self.showFullScreen()
+            log_progress(log, "界面", "已进入「分析结果与解读」全屏模式（按 Esc 或 F11 退出）")
+        else:
+            for widget in (
+                self.header_frame,
+                self.source_box,
+                self.sidebar_frame,
+                self.plan_box,
+                self.preview_box,
+            ):
+                widget.setVisible(True)
+            self.page_layout.setContentsMargins(14, 12, 14, 12)
+            self.fs_open_report_btn.setVisible(False)
+            self.fs_export_btn.setVisible(False)
+            self.result_fullscreen_btn.setText("⛶ 全屏查看")
+            self.result_fullscreen_btn.setObjectName("miniButton")
+            self.result_fullscreen_btn.style().unpolish(self.result_fullscreen_btn)
+            self.result_fullscreen_btn.style().polish(self.result_fullscreen_btn)
+            self.is_result_fullscreen = False
+            if self._pre_fs_was_maximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
+                if self._pre_fs_geometry is not None and self._pre_fs_geometry.isValid():
+                    self.setGeometry(self._pre_fs_geometry)
+            if self._pre_fs_main_sizes:
+                self.main_splitter.setSizes(self._pre_fs_main_sizes)
+            if self._pre_fs_right_sizes:
+                self.right_splitter.setSizes(self._pre_fs_right_sizes)
+            log_progress(log, "界面", "已退出全屏模式，恢复工作台布局")
+
+        QTimer.singleShot(0, self._rerender_current_result)
+        return self.is_result_fullscreen
+
+    def exit_result_fullscreen(self) -> None:
+        if self.is_result_fullscreen:
+            self.toggle_result_fullscreen(False)
+
+    def _rerender_current_result(self) -> None:
+        """在窗口缩放或全屏切换后，按当前视口宽度重排结果页中的图表尺寸。"""
+        if self.last_result is None:
+            return
+        scroll_bar = self.result_view.verticalScrollBar()
+        prev_ratio = (
+            scroll_bar.value() / scroll_bar.maximum()
+            if scroll_bar is not None and scroll_bar.maximum() > 0
+            else 0.0
+        )
+        if self.last_result_kind in ("analysis", "history") and isinstance(self.last_result.get("metrics"), dict):
+            self.result_view.setHtml(self._render_result_html(self.last_result))
+        elif self.last_result_kind == "doe":
+            self.result_view.setHtml(self._render_doe_html(self.last_result))
+        if scroll_bar is not None and scroll_bar.maximum() > 0:
+            scroll_bar.setValue(int(round(prev_ratio * scroll_bar.maximum())))
 
     def choose_output_dir(self):
         directory = QFileDialog.getExistingDirectory(
@@ -874,6 +805,8 @@ class QtWorkbench(QMainWindow):
         self.output_dir_label.setText(str(path))
         self.output_dir_label.setToolTip(str(path))
         self.status_label.setText(f"报告输出目录已设为：{path.name}")
+        self.status_label.setToolTip(f"报告输出目录：{path}")
+        log_progress(log, "界面", f"报告输出目录已切换为：{path}")
 
     def choose_file(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -887,13 +820,25 @@ class QtWorkbench(QMainWindow):
         self._start_file_load(path)
 
     def _start_file_load(self, path: str):
-        """在后台线程读取工作表列表及首个工作表，避免大文件阻塞界面。"""
+        """在后台线程读取工作表列表、首个工作表并完成列体检，避免大文件阻塞界面。"""
+        alpha = self._current_alpha()
+
         def _read_initial(file_path: str):
+            t0 = time.perf_counter()
+            log_progress(log, "数据", f"正在读取文件：{Path(file_path).name}…")
             sheets = core.list_sheets(file_path)
             first_df = core.read_sheet(file_path, sheets[0], header_row=1) if sheets else None
-            return file_path, sheets, first_df
+            profiles = planner.profile_dataframe(first_df, alpha=alpha) if (first_df is not None and not first_df.empty) else []
+            elapsed = time.perf_counter() - t0
+            if first_df is not None:
+                log_progress(
+                    log,
+                    "数据",
+                    f"已加载「{sheets[0]}」（表头第 1 行）：{len(first_df):,} 行 × {len(first_df.columns)} 列（耗时 {elapsed:.2f}s）",
+                )
+            return file_path, sheets, first_df, profiles
 
-        self._set_busy("正在读取数据文件…")
+        self._set_busy(f"正在读取 {Path(path).name}…")
         worker = CallableWorker(_read_initial, path)
         worker.signals.finished.connect(self._file_loaded)
         worker.signals.failed.connect(self._load_failed)
@@ -901,9 +846,14 @@ class QtWorkbench(QMainWindow):
         self.thread_pool.start(worker)
 
     def _file_loaded(self, payload):
-        path, sheets, first_df = payload
+        if len(payload) == 4:
+            path, sheets, first_df, profiles = payload
+        else:
+            path, sheets, first_df = payload
+            profiles = None
         self.file_path = path
         self.file_label.setText(path)
+        self.file_label.setToolTip(path)
         self.sheet = None
         self.header_row = 1
         self.header_row_spin.blockSignals(True)
@@ -920,7 +870,7 @@ class QtWorkbench(QMainWindow):
         self.sheet_combo.addItems(sheets)
         self.sheet_combo.blockSignals(False)
         if sheets and first_df is not None:
-            self._apply_loaded_sheet(sheets[0], first_df, header_row=1)
+            self._apply_loaded_sheet(sheets[0], first_df, header_row=1, precomputed_profiles=profiles)
             self._set_idle(self.status_label.text())
         else:
             self.preview_label.setText("工作簿中没有可读取的工作表")
@@ -933,30 +883,45 @@ class QtWorkbench(QMainWindow):
         self.load_sheet_async(self.sheet, header_row=value, force=True)
 
     def load_sheet_async(self, sheet: str, header_row: int | None = None, force: bool = False):
-        """切换工作表或表头行时在后台线程加载，避免大表冻结主线程。"""
+        """切换工作表或表头行时在后台线程加载并体检，避免大表冻结主线程。"""
         target_header = int(header_row if header_row is not None else self.header_row_spin.value())
         if not self.file_path or not sheet:
             return
         if not force and sheet == self.sheet and target_header == self.header_row:
             return
+        alpha = self._current_alpha()
+
+        def _read_sheet_task(fp: str, sh: str, hr: int):
+            t0 = time.perf_counter()
+            log_progress(log, "数据", f"正在切换工作表「{sh}」（表头第 {hr} 行）…")
+            df = core.read_sheet(fp, sh, header_row=hr)
+            profiles = planner.profile_dataframe(df, alpha=alpha) if not df.empty else []
+            elapsed = time.perf_counter() - t0
+            log_progress(
+                log,
+                "数据",
+                f"工作表「{sh}」就绪：{len(df):,} 行 × {len(df.columns)} 列（耗时 {elapsed:.2f}s）",
+            )
+            return sh, hr, df, profiles
+
         self._set_busy(f"正在读取 {sheet}（表头第 {target_header} 行）…")
-        worker = CallableWorker(
-            lambda fp, sh, hr: (sh, hr, core.read_sheet(fp, sh, header_row=hr)),
-            self.file_path,
-            sheet,
-            target_header,
-        )
+        worker = CallableWorker(_read_sheet_task, self.file_path, sheet, target_header)
         worker.signals.finished.connect(self._sheet_loaded)
         worker.signals.failed.connect(self._load_failed)
         self.active_worker = worker
         self.thread_pool.start(worker)
 
     def _sheet_loaded(self, payload):
-        sheet, header_row, df = payload
-        self._apply_loaded_sheet(sheet, df, header_row=header_row)
+        if len(payload) == 4:
+            sheet, header_row, df, profiles = payload
+        else:
+            sheet, header_row, df = payload
+            profiles = None
+        self._apply_loaded_sheet(sheet, df, header_row=header_row, precomputed_profiles=profiles)
         self._set_idle(self.status_label.text())
 
     def _load_failed(self, error: str):
+        log_progress(log, "错误", f"读取数据失败：{error}", level=logging.ERROR)
         self._set_idle("读取数据失败")
         QMessageBox.critical(self, "读取失败", error)
 
@@ -968,11 +933,18 @@ class QtWorkbench(QMainWindow):
         try:
             df = core.read_sheet(self.file_path, sheet, header_row=target_header)
         except core.AnalysisError as exc:
+            log_progress(log, "错误", f"读取工作表失败：{exc}", level=logging.ERROR)
             QMessageBox.critical(self, "读取失败", str(exc))
             return
         self._apply_loaded_sheet(sheet, df, header_row=target_header)
 
-    def _apply_loaded_sheet(self, sheet: str, df: pd.DataFrame, header_row: int = 1):
+    def _apply_loaded_sheet(
+        self,
+        sheet: str,
+        df: pd.DataFrame,
+        header_row: int = 1,
+        precomputed_profiles: list[dict] | None = None,
+    ):
         changed = (self.sheet is not None and self.sheet != sheet) or (self.df is not None and self.header_row != header_row)
         if changed:
             self.row_filters = []
@@ -997,50 +969,77 @@ class QtWorkbench(QMainWindow):
         self.scope_df = core.apply_row_filters(df, self.row_filters)
         self.scope_button.setEnabled(True)
         self.doe_analysis_button.setEnabled(True)
-        self.update_scope_view()
+        use_profiles = precomputed_profiles if (precomputed_profiles is not None and not self.row_filters) else None
+        self.update_scope_view(precomputed_profiles=use_profiles)
         self.method_changed(self.method_combo.currentText())
         self._configuration_changed()
         self._update_stepper(max(self.current_step, 2))
         self.side_scope_label.setText(f"{len(df):,} 行 · {len(df.columns)} 列（表头第 {self.header_row} 行）")
         suggested = core.suggest_header_row(df, current_header_row=self.header_row)
         if suggested is not None:
-            self.status_label.setText(
-                f"提示：第 {self.header_row} 行可能是大标题，可将「表头行」调为第 {suggested} 行"
-            )
+            hint_msg = f"提示：第 {self.header_row} 行可能是大标题，可将「表头」调为第 {suggested} 行"
+            self.status_label.setText(hint_msg)
+            self.status_label.setToolTip(hint_msg)
             self.preview_label.setText(
                 self.preview_label.text()
                 + f"　|　提示：检测到大量 Unnamed 列，建议将表头行改为第 {suggested} 行"
             )
+            log_progress(log, "提示", f"检测到大量 Unnamed 列，建议将「表头行」切换为第 {suggested} 行", level=logging.WARNING)
         else:
-            self.status_label.setText(f"数据已加载 · {len(df):,} 行 / {len(df.columns)} 列")
+            status_msg = f"数据已加载 · {len(df):,} 行 / {len(df.columns)} 列"
+            self.status_label.setText(status_msg)
+            self.status_label.setToolTip(status_msg)
 
-    def update_scope_view(self):
+    def update_scope_view(self, precomputed_profiles: list[dict] | None = None):
         if self.scope_df is None:
             return
-        frame = self.scope_df.head(100)
-        self.table.setUpdatesEnabled(False)
-        try:
-            self.table_model.clear()
-            self.table_model.setHorizontalHeaderLabels([str(name) for name in frame.columns])
-            self.table_model.setRowCount(len(frame))
-            self.table_model.setColumnCount(len(frame.columns))
-            for r, values in enumerate(frame.itertuples(index=False, name=None)):
-                for c, value in enumerate(values):
-                    text = "" if pd.isna(value) else str(value)
-                    item = QStandardItem(text)
-                    item.setEditable(False)
-                    self.table_model.setItem(r, c, item)
-        finally:
-            self.table.setUpdatesEnabled(True)
+        frame = self.scope_df.head(200)
+        self.table_model.set_dataframe(frame)
         self.preview_label.setText(
-            f"显示前 {len(frame):,} 行 · 当前范围 {len(self.scope_df):,} / {len(self.df):,} 行"
+            f"预览前 {len(frame):,} 行 · 当前范围 {len(self.scope_df):,} / {len(self.df):,} 行 · {len(frame.columns)} 列"
         )
         self.scope_summary.setText(
             f"已筛选 {len(self.scope_df):,}/{len(self.df):,} 行" if self.row_filters else f"全表 · {len(self.df):,} 行"
         )
+        # 先完成智能探索列体检，再复用列画像填充经典单方法下拉框，避免重复全表扫描
+        self.populate_explore_panel(precomputed_profiles=precomputed_profiles)
         self.populate_selectors()
-        self.populate_explore_panel()
+        self._check_summary_row_alert()
         self._refresh_stepper()
+
+    def _check_summary_row_alert(self):
+        """检测当前数据范围末尾是否混入合计/SUM 行，并展示醒目提示与一键排除入口。"""
+        alert = core.detect_summary_rows(self.scope_df) if self.scope_df is not None else None
+        self._summary_row_alert = alert
+        if alert is None:
+            self.summary_row_banner.setVisible(False)
+            return
+        self.summary_row_label.setText("⚠ " + alert["reason"])
+        self.exclude_summary_row_btn.setVisible(alert.get("suggested_filter") is not None)
+        self.summary_row_banner.setVisible(True)
+        log_progress(log, "警告", alert["reason"], level=logging.WARNING)
+
+    def exclude_detected_summary_row(self):
+        """按检测建议添加一条筛选规则，一键剔除末尾疑似汇总行。"""
+        if self.df is None or not self._summary_row_alert:
+            return
+        rule = self._summary_row_alert.get("suggested_filter")
+        if not rule:
+            return
+        if rule not in self.row_filters:
+            self.row_filters = list(self.row_filters) + [dict(rule)]
+        self.scope_df = core.apply_row_filters(self.df, self.row_filters)
+        self._clear_current_result()
+        self.update_scope_view()
+        col_disp = clean_label(rule.get("column_name")) or f"第{int(rule['column']) + 1}列"
+        cond = f"{col_disp} {rule['operator']} {rule.get('value', '')}".strip()
+        self.side_scope_label.setText(f"范围：{len(self.scope_df):,} / {len(self.df):,} 行")
+        self.status_label.setText(f"已排除疑似汇总行（条件：{cond}），当前 {len(self.scope_df):,} 行")
+        log_progress(
+            log,
+            "范围",
+            f"已一键排除疑似汇总行（筛选条件：{cond}）→ 保留 {len(self.scope_df):,} / {len(self.df):,} 行",
+        )
 
     # ------------------------------------------------------------------
     # 智能探索模式：全表体检 → 意图/变量驱动规划 → 自由勾选执行
@@ -1061,7 +1060,7 @@ class QtWorkbench(QMainWindow):
             pass
         return 0.05
 
-    def populate_explore_panel(self):
+    def populate_explore_panel(self, precomputed_profiles: list[dict] | None = None):
         if self.scope_df is None or self.scope_df.empty:
             self.column_profiles = []
             self.profile_summary_label.setVisible(False)
@@ -1073,7 +1072,10 @@ class QtWorkbench(QMainWindow):
             self.factors_count_label.setText("已选 0 列")
             return
 
-        self.column_profiles = planner.profile_dataframe(self.scope_df, alpha=self._current_alpha())
+        if precomputed_profiles is not None and len(precomputed_profiles) == self.scope_df.shape[1]:
+            self.column_profiles = precomputed_profiles
+        else:
+            self.column_profiles = planner.profile_dataframe(self.scope_df, alpha=self._current_alpha())
         num_cols = [p for p in self.column_profiles if p["kind"] == "numeric"]
         cat_cols = [p for p in self.column_profiles if p["kind"] == "category"]
         skew_cnt = sum(1 for p in num_cols if p["looks_normal"] is False)
@@ -1089,6 +1091,7 @@ class QtWorkbench(QMainWindow):
         )
         self.profile_summary_label.setText(summary)
         self.profile_summary_label.setVisible(True)
+        log_progress(log, "体检", summary)
         self.plan_button.setEnabled(True)
         self.select_num_factors_btn.setEnabled(True)
         self.select_all_factors_btn.setEnabled(True)
@@ -1214,6 +1217,11 @@ class QtWorkbench(QMainWindow):
                     pass
         return specs
 
+    def _on_spec_text_changed(self, *_args):
+        if self._updating_explore:
+            return
+        self._spec_debounce_timer.start()
+
     def _on_explore_vars_changed(self, *_args):
         if self._updating_explore:
             return
@@ -1263,8 +1271,22 @@ class QtWorkbench(QMainWindow):
         self._update_factors_count_label()
         self._render_smart_plan(plan)
         self.status_label.setText("已根据意图生成推荐方案，可勾选微调后执行")
+        self.status_label.setToolTip("已根据意图生成推荐方案，可勾选微调后执行")
+        target_name = (
+            clean_label(self.scope_df.columns[plan["target_col"]])
+            if plan.get("target_col") is not None
+            else "未指定"
+        )
+        rec_a = sum(1 for a in plan.get("analyses") or [] if a.get("recommended"))
+        rec_c = sum(1 for c in plan.get("charts") or [] if c.get("recommended"))
+        log_progress(
+            log,
+            "规划",
+            f"意图解析完成 → 目标 Y={target_name}，候选因子 {len(plan.get('factor_cols') or [])} 列，推荐 {rec_a} 项分析 + {rec_c} 张图表",
+        )
 
     def refresh_smart_plan(self):
+        self._spec_debounce_timer.stop()
         if self.scope_df is None or self.scope_df.empty:
             return
         target_col = self.explore_target_combo.currentData()
@@ -1322,6 +1344,9 @@ class QtWorkbench(QMainWindow):
         self._update_plan_run_state()
 
     def _selected_plan_items(self) -> tuple[list[dict], list[dict]]:
+        if self._spec_debounce_timer.isActive():
+            self._spec_debounce_timer.stop()
+            self.refresh_smart_plan()
         analyses = [spec for box, spec in self.plan_analysis_checks if box.isChecked()]
         charts = [spec for box, spec in self.plan_chart_checks if box.isChecked()]
         return analyses, charts
@@ -1349,6 +1374,11 @@ class QtWorkbench(QMainWindow):
         target_col = self.explore_target_combo.currentData()
 
         self._set_busy(f"正在执行方案（{len(analyses)} 项分析 · {len(charts)} 张图表）…")
+        log_progress(
+            log,
+            "方案",
+            f"提交智能探索任务：{len(analyses)} 项分析 · {len(charts)} 张图表（输出目录：{self.output_root}）",
+        )
         worker = CallableWorker(
             explorer.execute_plan,
             self.df,
@@ -1383,6 +1413,11 @@ class QtWorkbench(QMainWindow):
             self.side_scope_label.setText(
                 f"范围：{len(self.scope_df):,} / {len(self.df):,} 行"
             )
+            log_progress(
+                log,
+                "范围",
+                f"已应用 {len(self.row_filters)} 条筛选条件：保留 {len(self.scope_df):,} / {len(self.df):,} 行",
+            )
             self._update_stepper(3)
 
     def method_changed(self, label):
@@ -1403,18 +1438,21 @@ class QtWorkbench(QMainWindow):
             self.factor_list.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
             self.factor_list.setMinimumHeight(110)
             self.factor_list.setMaximumHeight(150)
-            self.response_combo = QComboBox()
+            self.response_combo = NoWheelComboBox()
             self.response_combo.setMinimumHeight(34)
             self.response_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             self.response_combo.setMinimumContentsLength(14)
-            self.selector_form.addRow("因子列（多选）", self.factor_list)
-            self.selector_form.addRow("响应变量", self.response_combo)
+            roles = spec.column_roles
+            factor_role = roles[0] if len(roles) >= 1 else "因子列（多选）"
+            resp_role = roles[1] if len(roles) >= 2 else "响应变量"
+            self.selector_form.addRow(factor_role, self.factor_list)
+            self.selector_form.addRow(resp_role, self.response_combo)
             self.populate_selectors()
             self.factor_list.itemSelectionChanged.connect(self._configuration_changed)
             self.response_combo.currentIndexChanged.connect(self._configuration_changed)
         else:
             for index in range(spec.n_columns):
-                combo = QComboBox()
+                combo = NoWheelComboBox()
                 combo.setMinimumHeight(34)
                 combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
                 combo.setMinimumContentsLength(14)
@@ -1452,21 +1490,41 @@ class QtWorkbench(QMainWindow):
         scope = self.scope_df if self.scope_df is not None else self.df
         spec = core.get_method(self.method_combo.currentText())
 
+        profile_by_idx = (
+            {p["index"]: p for p in self.column_profiles}
+            if len(self.column_profiles) == len(self.df.columns)
+            else {}
+        )
         col_meta: list[tuple[str, bool]] = []
         for i, name in enumerate(self.df.columns):
-            series = scope.iloc[:, i]
-            non_null = int(series.notna().sum())
-            numeric_valid = int(pd.to_numeric(series, errors="coerce").notna().sum())
-            is_numeric = numeric_valid > 0 and (non_null == 0 or numeric_valid >= non_null * 0.5)
-            if is_numeric:
-                label = f"{i + 1} · {name}（数值，{numeric_valid:,} 行）"
+            disp = clean_label(name) or str(name)
+            prof = profile_by_idx.get(i)
+            if prof is not None:
+                is_numeric = bool(prof["is_numeric"])
+                if is_numeric:
+                    label = f"{i + 1} · {disp}（数值，{prof['non_null']:,} 行）"
+                else:
+                    label = f"{i + 1} · {disp}（分类，{prof['n_unique']} 类）"
             else:
-                n_unique = int(series.dropna().nunique())
-                label = f"{i + 1} · {name}（分类，{n_unique} 类）"
+                series = scope.iloc[:, i]
+                non_null = int(series.notna().sum())
+                numeric_valid = int(pd.to_numeric(series, errors="coerce").notna().sum())
+                is_numeric = numeric_valid > 0 and (non_null == 0 or numeric_valid >= non_null * 0.5)
+                if is_numeric:
+                    label = f"{i + 1} · {disp}（数值，{numeric_valid:,} 行）"
+                else:
+                    n_unique = int(series.dropna().nunique())
+                    label = f"{i + 1} · {disp}（分类，{n_unique} 类）"
             col_meta.append((label, is_numeric))
 
         labels = [item[0] for item in col_meta]
         if spec.n_columns is None:
+            prev_resp = self.response_combo.currentData()
+            prev_selected = {
+                self.factor_list.item(i).data(Qt.ItemDataRole.UserRole)
+                for i in range(self.factor_list.count())
+                if self.factor_list.item(i).isSelected()
+            }
             self.factor_list.clear()
             self.response_combo.clear()
             for index, (label, is_numeric) in enumerate(col_meta):
@@ -1476,25 +1534,44 @@ class QtWorkbench(QMainWindow):
                 item.setData(Qt.ItemDataRole.UserRole, index)
                 self.factor_list.addItem(item)
                 self.response_combo.addItem(label, index)
-            detected = doe_analysis.detect_doe_columns(scope)
-            candidates = set(detected.get("factor_candidates") or [])
-            for i in range(self.factor_list.count()):
-                item = self.factor_list.item(i)
-                name = str(self.df.columns[item.data(Qt.ItemDataRole.UserRole)])
-                if name in candidates:
-                    item.setSelected(True)
-            response_name = detected.get("response")
-            if response_name is not None:
-                index = next(
-                    (
+
+            if spec.label == "DOE 试验分析":
+                detected = doe_analysis.detect_doe_columns(scope)
+                candidates = set(detected.get("factor_candidates") or [])
+                for i in range(self.factor_list.count()):
+                    item = self.factor_list.item(i)
+                    name = str(self.df.columns[item.data(Qt.ItemDataRole.UserRole)])
+                    if name in candidates:
+                        item.setSelected(True)
+                response_name = detected.get("response")
+                if response_name is not None:
+                    index = next(
+                        (
+                            i
+                            for i in range(self.response_combo.count())
+                            if str(self.df.columns[self.response_combo.itemData(i)]) == response_name
+                        ),
+                        -1,
+                    )
+                    if index >= 0:
+                        self.response_combo.setCurrentIndex(index)
+            else:
+                for i in range(self.factor_list.count()):
+                    item = self.factor_list.item(i)
+                    if item.data(Qt.ItemDataRole.UserRole) in prev_selected:
+                        item.setSelected(True)
+                if prev_resp is not None and self.response_combo.findData(prev_resp) >= 0:
+                    self.response_combo.setCurrentIndex(self.response_combo.findData(prev_resp))
+                elif self.response_combo.count() > 0:
+                    # 默认挑选最后一个非序号数值列作为因变量 Y
+                    non_id_positions = [
                         i
                         for i in range(self.response_combo.count())
-                        if str(self.df.columns[self.response_combo.itemData(i)]) == response_name
-                    ),
-                    -1,
-                )
-                if index >= 0:
-                    self.response_combo.setCurrentIndex(index)
+                        if not profile_by_idx.get(self.response_combo.itemData(i), {}).get("is_id_like", False)
+                    ]
+                    self.response_combo.setCurrentIndex(
+                        non_id_positions[-1] if non_id_positions else self.response_combo.count() - 1
+                    )
         else:
             used_columns: set[int] = set()
             kinds = spec.column_kinds or ("numeric",) * len(self.column_selectors)
@@ -1550,8 +1627,11 @@ class QtWorkbench(QMainWindow):
         self.last_result = None
         self.last_result_kind = None
         self.result_view.clear()
+        self.result_meta_label.setText("尚未生成分析结果")
         self.open_report_button.setEnabled(False)
         self.export_button.setEnabled(False)
+        self.fs_open_report_btn.setEnabled(False)
+        self.fs_export_btn.setEnabled(False)
 
     def _invalidate_analysis_result(self):
         self._clear_current_result()
@@ -1564,18 +1644,22 @@ class QtWorkbench(QMainWindow):
             return "请先导入 Excel 数据。"
         spec = core.get_method(self.method_combo.currentText())
         if spec.n_columns is None:
+            min_factors = max(1, (spec.min_columns or 3) - 1)
+            max_factors = max(min_factors, (spec.max_columns or 12) - 1)
             factors = [
                 self.factor_list.item(i).data(Qt.ItemDataRole.UserRole)
                 for i in range(self.factor_list.count())
                 if self.factor_list.item(i).isSelected()
             ]
             response = self.response_combo.currentData()
-            if len(factors) < 2:
-                return "至少选择 2 个数值因子列。"
+            if len(factors) < min_factors:
+                return f"至少选择 {min_factors} 个数值自变量/因子列。"
+            if len(factors) > max_factors:
+                return f"{spec.label}最多支持 {max_factors} 个自变量/因子列（当前已选 {len(factors)} 列）。"
             if response is None:
-                return "请选择响应变量。"
+                return "请选择因变量 / 响应变量。"
             if response in factors:
-                return "响应变量不能同时作为因子列。"
+                return "因变量 / 响应变量不能同时作为自变量或因子列。"
         else:
             if len(self.df.columns) < spec.n_columns:
                 return f"{spec.label}至少需要 {spec.n_columns} 列数据。"
@@ -1627,10 +1711,18 @@ class QtWorkbench(QMainWindow):
                 raise ValueError
             spec = core.get_method(self.method_combo.currentText())
             if spec.n_columns is None:
-                factors = [self.factor_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.factor_list.count()) if self.factor_list.item(i).isSelected()]
+                min_factors = max(1, (spec.min_columns or 3) - 1)
+                max_factors = max(min_factors, (spec.max_columns or 12) - 1)
+                factors = [
+                    self.factor_list.item(i).data(Qt.ItemDataRole.UserRole)
+                    for i in range(self.factor_list.count())
+                    if self.factor_list.item(i).isSelected()
+                ]
                 response = self.response_combo.currentData()
-                if len(factors) < 2 or response is None or response in factors:
-                    raise ValueError("DOE 分析需要至少 2 个因子，且响应列不能同时作为因子。")
+                if not (min_factors <= len(factors) <= max_factors) or response is None or response in factors:
+                    raise ValueError(
+                        f"{spec.label}需要 {min_factors}–{max_factors} 个自变量/因子列，且因变量不能同时作为自变量。"
+                    )
                 columns = factors + [response]
             else:
                 columns = [combo.currentData() for combo in self.column_selectors]
@@ -1671,109 +1763,55 @@ class QtWorkbench(QMainWindow):
         self.active_worker = worker
         self.thread_pool.start(worker)
 
+    def _cached_image_size(self, path: Path) -> tuple[int, int] | None:
+        key = str(path)
+        cached = self._image_size_cache.get(key)
+        if cached is not None:
+            return cached
+        img_size = QImageReader(key).size()
+        if img_size.isValid() and img_size.width() > 0 and img_size.height() > 0:
+            dims = (int(img_size.width()), int(img_size.height()))
+            self._image_size_cache[key] = dims
+            return dims
+        return None
+
     def _render_result_html(self, result: dict) -> str:
-        """把统计结果、明细表、结论、AI 解读与图表渲染为 QTextBrowser HTML。"""
-        style = (
-            "<style>"
-            "body { font-family: 'Microsoft YaHei UI'; color: #1E293B; line-height: 1.5; }"
-            "h2 { color: #14263D; margin-bottom: 6px; }"
-            "h3 { color: #19344F; margin-top: 14px; margin-bottom: 6px; }"
-            "table { border-collapse: collapse; width: 100%; margin: 6px 0 12px 0; }"
-            "th, td { border: 1px solid #D8E1EC; padding: 5px 8px; text-align: left; }"
-            "th { background: #F1F5F9; color: #19344F; font-weight: 700; }"
-            ".chart-wrap { margin: 8px 0 12px 0; }"
-            "</style>"
+        """委托独立 HTML 渲染模块输出统计报告页面。"""
+        return render_analysis_html(
+            result,
+            viewport_width=self.result_view.viewport().width(),
+            is_fullscreen=self.is_result_fullscreen,
+            image_size_lookup=self._cached_image_size,
         )
-        metrics_rows = "".join(
-            f"<tr><th>{html.escape(str(name))}</th>"
-            f"<td>{html.escape(format_metric_value(value))}</td></tr>"
-            for name, value in (result.get("metrics") or {}).items()
-        )
-        filters = result.get("input", {}).get("row_filters") or []
-        filter_line = ""
-        if filters:
-            rendered_filters = []
-            for rule in filters:
-                column = rule.get("column_name") or f"第{int(rule.get('column', 0)) + 1}列"
-                value = rule.get("value", "")
-                rendered_filters.append(
-                    f"{column} {rule.get('operator', '')} {value}".strip()
-                )
-            filter_line = (
-                "<p><b>筛选范围：</b>"
-                + html.escape("；".join(rendered_filters))
-                + "</p>"
-            )
 
-        tables_html = []
-        for table in result.get("tables") or []:
-            columns = table.get("columns") or []
-            rows = table.get("rows") or []
-            if not columns:
-                continue
-            title = html.escape(str(table.get("title") or "详细结果"))
-            header = "".join(f"<th>{html.escape(str(col))}</th>" for col in columns)
-            body_rows = []
-            for row in rows:
-                cells = "".join(
-                    "<td>"
-                    + html.escape(
-                        "—" if val is None or val == "" else format_metric_value(val)
-                    )
-                    + "</td>"
-                    for val in row
-                )
-                body_rows.append(f"<tr>{cells}</tr>")
-            tables_html.append(
-                f"<h3>{title}</h3><table><tr>{header}</tr>{''.join(body_rows)}</table>"
-            )
-
-        interpretation = format_interpretation_text(result.get("interpretation") or {})
-        max_img_width = max(480, self.result_view.viewport().width() - 48)
-        charts_html = []
-        for chart_path in result.get("charts") or []:
-            path = Path(chart_path)
-            if not path.is_file():
-                continue
-            img_size = QImageReader(str(path)).size()
-            width = min(img_size.width(), max_img_width) if img_size.isValid() and img_size.width() > 0 else max_img_width
-            url = html.escape(path.resolve().as_uri())
-            caption = html.escape(_chart_label(path))
-            charts_html.append(
-                f'<div class="chart-wrap"><p><b>{caption}</b></p>'
-                f'<img src="{url}" width="{width}" alt="{caption}"></div>'
-            )
-
-        return (
-            style
-            + "<h2>" + html.escape(result.get("method", "分析结果")) + "</h2>"
-            + f"<p><b>样本量：</b>{result.get('input', {}).get('n', '—')}　"
-            + f"<b>耗时：</b>{result.get('duration_sec', '—')} 秒</p>"
-            + filter_line
-            + (f"<table>{metrics_rows}</table>" if metrics_rows else "")
-            + "".join(tables_html)
-            + "<h3>结论</h3><p>" + html.escape(result.get("conclusion", "")).replace("\n", "<br>") + "</p>"
-            + (
-                "<h3>AI 解读与建议</h3><p>"
-                + html.escape(interpretation).replace("\n", "<br>")
-                + "</p>"
-                if interpretation
-                else ""
-            )
-            + (f"<h3>图表</h3>{''.join(charts_html)}" if charts_html else "")
-        )
+    def _update_result_meta_label(self, result: dict) -> None:
+        method = clean_label(result.get("method") or "分析结果")
+        n_val = result.get("input", {}).get("n")
+        n_charts = len(result.get("charts") or [])
+        parts = [method]
+        if n_val is not None:
+            parts.append(f"n={n_val}")
+        if n_charts:
+            parts.append(f"{n_charts} 张图表")
+        meta_text = " · ".join(parts)
+        self.result_meta_label.setText(meta_text)
+        self.result_meta_label.setToolTip(meta_text)
 
     def analysis_finished(self, result):
         self.last_result = result
         self.last_result_kind = "analysis"
         self.run_button.setEnabled(True)
         self._set_idle(f"分析完成 · n={result.get('input', {}).get('n', '—')}")
+        self._update_result_meta_label(result)
         self.result_view.setHtml(self._render_result_html(result))
         self.open_report_button.setEnabled(True)
         self.export_button.setEnabled(True)
+        self.fs_open_report_btn.setEnabled(True)
+        self.fs_export_btn.setEnabled(True)
         self._update_stepper(4)
 
     def analysis_failed(self, error):
+        log_progress(log, "错误", f"分析失败：{error}", level=logging.ERROR)
         self.run_button.setEnabled(True)
         self._set_idle("分析失败，可修改方案后重试")
         self.status_label.setText("分析失败")
@@ -1818,40 +1856,20 @@ class QtWorkbench(QMainWindow):
         self.thread_pool.start(worker)
 
     def _render_doe_html(self, result: dict) -> str:
-        style = (
-            "<style>"
-            "body { font-family: 'Microsoft YaHei UI'; color: #1E293B; line-height: 1.5; }"
-            "h2 { color: #14263D; margin-bottom: 6px; }"
-            "table { border-collapse: collapse; width: 100%; margin: 6px 0 12px 0; }"
-            "th, td { border: 1px solid #D8E1EC; padding: 5px 8px; text-align: left; }"
-            "th { background: #F1F5F9; color: #19344F; font-weight: 700; }"
-            "</style>"
-        )
-        return (
-            style
-            + "<h2>DOE 设计已生成</h2>"
-            + "<table>"
-            + "".join(
-                f"<tr><th>{html.escape(str(key))}</th><td>{html.escape(str(value))}</td></tr>"
-                for key, value in (result.get("summary") or {}).items()
-            )
-            + "</table><p><b>因子：</b>"
-            + html.escape("、".join(result.get("factor_names") or []))
-            + "</p><p><b>运行表：</b>"
-            + html.escape(str(result.get("xlsx_path", "")))
-            + "</p><p><b>设计说明：</b>"
-            + html.escape(str(result.get("report_md", "")))
-            + "</p>"
-        )
+        return render_doe_html(result)
 
     def design_finished(self, result):
         self.last_result = result
         self.last_result_kind = "doe"
         self._set_idle("DOE 设计已生成")
+        self.result_meta_label.setText("DOE 试验设计")
         self.result_view.setHtml(self._render_doe_html(result))
         self.open_report_button.setEnabled(True)
         self.export_button.setEnabled(True)
+        self.fs_open_report_btn.setEnabled(True)
+        self.fs_export_btn.setEnabled(True)
         self._update_stepper(4)
+        log_progress(log, "完成", f"DOE 设计已生成 → {result.get('run_dir', '')}")
 
     def open_history_dialog(self, reports_root=None):
         target_root = reports_root if reports_root is not None else self.output_root
@@ -1868,23 +1886,30 @@ class QtWorkbench(QMainWindow):
         try:
             result = report_module.load_run_result(run_dir)
         except Exception as exc:  # noqa: BLE001
+            log_progress(log, "错误", f"加载历史报告失败：{exc}", level=logging.ERROR)
             QMessageBox.critical(self, "加载历史报告失败", str(exc))
             return
         self.last_result = result
         if isinstance(result.get("metrics"), dict):
             self.last_result_kind = "history"
+            self._update_result_meta_label(result)
             self.result_view.setHtml(self._render_result_html(result))
         else:
             self.last_result_kind = "doe"
+            self.result_meta_label.setText("历史 DOE 设计")
             self.result_view.setHtml(self._render_doe_html(result))
         self.open_report_button.setEnabled(True)
         self.export_button.setEnabled(True)
+        self.fs_open_report_btn.setEnabled(True)
+        self.fs_export_btn.setEnabled(True)
         label = result.get("method") or Path(run_dir).name
         self.status_label.setText(f"已加载历史报告 · {label}")
         self.task_state_label.setText(f"历史记录：{Path(run_dir).name}")
         self._update_stepper(4)
+        log_progress(log, "历史", f"已加载历史报告：{label}（{Path(run_dir).name}）")
 
     def operation_failed(self, error):
+        log_progress(log, "错误", f"任务失败：{error}", level=logging.ERROR)
         self._set_idle("任务失败，可调整参数后重试")
         QMessageBox.critical(self, "操作失败", error)
 
@@ -1893,6 +1918,7 @@ class QtWorkbench(QMainWindow):
         QMessageBox.information(self, "导出完成", "\n".join(paths.values()))
 
     def export_failed(self, error):
+        log_progress(log, "错误", f"报告导出失败：{error}", level=logging.ERROR)
         self._set_idle("报告导出失败")
         QMessageBox.critical(self, "导出失败", error)
 
@@ -1923,6 +1949,8 @@ class QtWorkbench(QMainWindow):
         self.doe_analysis_button.setEnabled(False)
         self.history_button.setEnabled(False)
         self.open_report_button.setEnabled(False)
+        self.fs_open_report_btn.setEnabled(False)
+        self.fs_export_btn.setEnabled(False)
         self._set_configuration_enabled(False)
         for button in self._step_buttons:
             button.setEnabled(False)
@@ -1944,9 +1972,10 @@ class QtWorkbench(QMainWindow):
         self.scope_button.setEnabled(self.df is not None)
         self.doe_analysis_button.setEnabled(self.df is not None)
         self.history_button.setEnabled(True)
-        self.open_report_button.setEnabled(
-            bool(self.last_result and self.last_result.get("run_dir"))
-        )
+        has_run_dir = bool(self.last_result and self.last_result.get("run_dir"))
+        self.open_report_button.setEnabled(has_run_dir)
+        self.fs_open_report_btn.setEnabled(has_run_dir)
+        self.fs_export_btn.setEnabled(self.last_result is not None)
         self._set_configuration_enabled(True)
         for button in self._step_buttons:
             button.setEnabled(True)
@@ -1968,6 +1997,10 @@ class QtWorkbench(QMainWindow):
         self.explore_target_combo.setEnabled(enabled)
         self.explore_factors_list.setEnabled(enabled)
         self.explore_group_combo.setEnabled(enabled)
+        has_profiles = bool(self.column_profiles)
+        self.select_num_factors_btn.setEnabled(enabled and has_profiles)
+        self.select_all_factors_btn.setEnabled(enabled and has_profiles)
+        self.clear_factors_btn.setEnabled(enabled and has_profiles)
         for field in (self.spec_lsl, self.spec_usl, self.spec_target, self.spec_subgroup):
             field.setEnabled(enabled)
         for box, _spec in self.plan_analysis_checks:
@@ -2048,74 +2081,29 @@ class QtWorkbench(QMainWindow):
                 event.ignore()
                 return
         self._hide_progress_timer.stop()
+        self._spec_debounce_timer.stop()
+        self._resize_render_timer.stop()
+        log_progress(log, "退出", "工作台窗口已关闭")
         event.accept()
 
 
-STYLE = """
-QMainWindow { background: #F3F6FA; color: #1E293B; font-family: 'Microsoft YaHei UI'; font-size: 10pt; }
-QWidget { color: #1E293B; font-family: 'Microsoft YaHei UI'; font-size: 10pt; }
-QWidget#appRoot { background: #F3F6FA; }
-QFrame#header { background: #14263D; border-radius: 12px; }
-QFrame#sidebar { background: #FFFFFF; border: 1px solid #D8E1EC; border-radius: 10px; }
-QLabel#sideTitle { color: #19344F; font-size: 12pt; font-weight: 700; padding: 2px 4px 8px 4px; }
-QLabel#sectionSubTitle { color: #19344F; font-size: 9.5pt; font-weight: 700; margin-top: 6px; }
-QTabWidget::pane { border: 1px solid #D8E1EC; border-radius: 8px; background: #FFFFFF; top: -1px; }
-QTabBar::tab { background: #E8EEF5; color: #31465B; padding: 7px 14px; border-top-left-radius: 7px; border-top-right-radius: 7px; margin-right: 4px; font-weight: 600; }
-QTabBar::tab:selected { background: #0F766E; color: #FFFFFF; }
-QScrollArea { background: #FFFFFF; }
-QWidget#scrollCanvas { background: #FFFFFF; }
-QLabel#sideInfo { color: #31576D; background: #EAF4F3; border: 1px solid #D7EAE7; border-radius: 7px; padding: 9px; }
-QLabel#stepStatus { color: #53697D; background: #F6F9FC; border: 1px solid #E4EBF2; border-radius: 7px; padding: 9px; }
-QLabel#validationHint { color: #8A5A14; background: #FFF8E8; border: 1px solid #F2DFB1; border-radius: 6px; padding: 7px 9px; }
-QLabel#validationHint[validationState="ready"] { color: #176B62; background: #EAF6F3; border-color: #C8E7DE; }
-QLabel#appTitle { background: transparent; color: #F8FAFC; font-size: 21pt; font-weight: 700; }
-QLabel#appSubtitle { background: transparent; color: #B9C9DB; font-size: 10pt; }
-QLabel#headerStatus { color: #D8E6F2; background: #203852; border: 1px solid #35516C; border-radius: 8px; padding: 8px 12px; }
-QLabel#muted { color: #64748B; }
-QGroupBox { background: #FFFFFF; border: 1px solid #D8E1EC; border-radius: 10px; margin-top: 12px; padding-top: 12px; font-weight: 700; color: #19344F; }
-QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 6px; }
-QLineEdit, QComboBox { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px; padding: 4px 8px; min-height: 24px; selection-background-color: #CDEFE8; }
-QListWidget { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px; padding: 4px; selection-background-color: #CDEFE8; }
-QLineEdit:focus, QComboBox:focus, QListWidget:focus { border: 2px solid #2B9B91; }
-QComboBox::drop-down { border: 0; width: 24px; }
-QPushButton { background: #E8EEF5; color: #20364D; border: 1px solid #D4DEE9; border-radius: 7px; padding: 8px 12px; min-height: 18px; }
-QPushButton:hover { background: #DDE7F1; }
-QPushButton:pressed { background: #C8D8E7; padding-top: 9px; padding-bottom: 7px; }
-QPushButton:focus { border: 2px solid #2B9B91; }
-QPushButton:disabled { color: #93A1B0; background: #EDF1F5; }
-QPushButton#stepButton { text-align: left; background: transparent; border: 1px solid transparent; color: #53697D; padding: 10px 9px; }
-QPushButton#stepButton:hover { background: #F1F6FA; border-color: #E1E8EF; }
-QPushButton#stepButton:checked { background: #E9F5F3; border-color: #C7E5E0; color: #0F625C; font-weight: 700; }
-QPushButton#stepButton[stepState="complete"] { color: #0F766E; }
-QPushButton#stepButton[stepState="upcoming"] { color: #8291A1; }
-QPushButton#stepButton:pressed { background: #D8EAE7; }
-QProgressBar#sideProgress { background: #E8EEF5; border: 0; border-radius: 5px; max-width: 10px; }
-QProgressBar#sideProgress::chunk { background: #0F766E; border-radius: 5px; }
-QProgressBar { background: #E8EEF5; border: 0; border-radius: 4px; min-height: 8px; max-height: 8px; }
-QProgressBar::chunk { background: #0F766E; border-radius: 4px; }
-QProgressBar#sideProgress { min-width: 10px; max-width: 10px; min-height: 220px; max-height: 220px; }
-QPushButton#primaryButton { background: #0F766E; color: white; border: 0; font-weight: 700; padding: 10px 14px; }
-QPushButton#primaryButton:hover { background: #0B5D57; }
-QPushButton#secondaryButton { background: #FFFFFF; }
-QPushButton#miniButton { background: #FFFFFF; padding: 3px 9px; min-height: 22px; font-size: 12px; border-radius: 5px; }
-QTableView { background: #FFFFFF; alternate-background-color: #F5F8FC; border: 1px solid #D8E1EC; border-radius: 6px; gridline-color: #E8EEF4; selection-background-color: #CDEFE8; selection-color: #123B37; }
-QListWidget::item { padding: 6px; border-radius: 4px; }
-QListWidget::item:selected { background: #DDF1EE; color: #123B37; }
-QCheckBox { spacing: 8px; }
-QCheckBox::indicator { width: 17px; height: 17px; }
-QCheckBox::indicator:checked { background: #0F766E; border: 1px solid #0F766E; border-radius: 4px; }
-QCheckBox::indicator:unchecked { background: #FFFFFF; border: 1px solid #A9B7C5; border-radius: 4px; }
-QHeaderView::section { background: #EAF0F6; color: #31465B; padding: 8px; border: 0; border-right: 1px solid #D8E1EC; font-weight: 700; }
-QTextBrowser { background: #FBFCFE; border: 1px solid #E2E8F0; border-radius: 6px; padding: 12px; }
-QSplitter::handle { background: #E3EAF2; width: 5px; height: 5px; }
-"""
-
-
 def main():
-    setup_logging()
+    setup_logging(console_level=logging.INFO)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     window = QtWorkbench()
+    screen = window.screen() or app.primaryScreen()
+    if screen is not None:
+        avail = screen.availableGeometry()
+        area_pct = (window.width() * window.height()) / max(1, avail.width() * avail.height()) * 100.0
+        log_progress(
+            log,
+            "启动",
+            f"工作台已就绪 · 屏幕可用区域 {avail.width()}×{avail.height()} → 居中窗口 {window.width()}×{window.height()}（约占屏幕 {area_pct:.0f}%）",
+        )
+    else:
+        log_progress(log, "启动", f"工作台已就绪 · 窗口尺寸 {window.width()}×{window.height()}")
+    log_progress(log, "启动", f"报告默认目录：{window.output_root} | 日志文件：{LOGS_DIR / 'workbench.log'}")
     window.show()
     sys.exit(app.exec())
 

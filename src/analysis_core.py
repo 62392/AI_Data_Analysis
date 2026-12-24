@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import shutil
 import time
 from pathlib import Path
@@ -18,7 +19,7 @@ import pandas as pd
 from config.settings import DEFAULT_ALPHA, DEFAULT_VISIBLE, REPORTS_DIR
 from . import interpret as interpret_module
 from . import report
-from .common import now_iso
+from .common import clean_label, log_progress, now_iso
 from .methods import METHODS, MethodSpec, get_method
 from .mtb_bridge import BridgeError, MinitabBridge
 
@@ -123,6 +124,141 @@ def suggest_header_row(df: pd.DataFrame, current_header_row: int = 1, max_scan: 
     return None
 
 
+_SUMMARY_ROW_RE = re.compile(
+    r"^(合计|总计|汇总|小计|总和|求和|平均|均值|total|grand\s*total|subtotal|sum|average|mean)\s*[:：]?$",
+    re.IGNORECASE,
+)
+
+
+def detect_summary_rows(df: pd.DataFrame) -> dict | None:
+    """检测数据表末尾是否混入 Excel 合计/汇总（SUM）行。
+
+    返回字典 ``{"rows": [1基行号...], "sum_match_cols": int, "reason": str, "suggested_filter": dict | None}``，
+    若未检测到则返回 ``None``。
+    """
+    if df is None or len(df) < 5 or df.shape[1] < 2:
+        return None
+
+    last_pos = len(df) - 1
+    min_pos = max(4, len(df) - 3)
+
+    matched_pos: int | None = None
+    keyword_hit: tuple[int, str] | None = None
+    sum_match_cols = 0
+    numeric_sep_candidate: tuple[int, float] | None = None
+
+    for pos in range(last_pos, min_pos - 1, -1):
+        row = df.iloc[pos]
+        if bool(row.isna().all()):
+            continue
+        prev = df.iloc[:pos]
+
+        # 1) 文本关键字识别（如“合计”“总计”“Total”）
+        cur_keyword: tuple[int, str] | None = None
+        for idx in range(df.shape[1]):
+            val = row.iloc[idx]
+            if pd.isna(val):
+                continue
+            text = str(val).strip()
+            if text and _SUMMARY_ROW_RE.match(text):
+                cur_keyword = (idx, text)
+                break
+
+        # 2) 数值求和特征识别（即使没有写“合计”二字也能识别 =SUM(...) 行）
+        cur_sum_matches = 0
+        cur_sep_candidate: tuple[int, float] | None = None
+        for idx in range(df.shape[1]):
+            series = pd.to_numeric(df.iloc[:, idx], errors="coerce")
+            cur_val = series.iloc[pos]
+            if pd.isna(cur_val) or not np.isfinite(float(cur_val)):
+                continue
+            prev_vals = series.iloc[:pos].dropna().to_numpy(dtype=float)
+            prev_vals = prev_vals[np.isfinite(prev_vals)]
+            if prev_vals.size < 4:
+                continue
+            prev_sum = float(prev_vals.sum())
+            lv = float(cur_val)
+            if abs(prev_sum) <= 1e-9:
+                continue
+            rel_err = abs(lv - prev_sum) / abs(prev_sum)
+            max_abs_prev = float(np.max(np.abs(prev_vals)))
+            if rel_err <= 0.01 and max_abs_prev > 0 and abs(lv) > 2.5 * max_abs_prev:
+                cur_sum_matches += 1
+                if cur_sep_candidate is None and lv > float(np.max(prev_vals)):
+                    cur_sep_candidate = (idx, float(np.max(prev_vals)))
+
+        if cur_keyword is not None or cur_sum_matches >= 3:
+            matched_pos = pos
+            keyword_hit = cur_keyword
+            sum_match_cols = cur_sum_matches
+            numeric_sep_candidate = cur_sep_candidate
+            break
+
+    if matched_pos is None:
+        return None
+
+    pos = matched_pos
+    prev = df.iloc[:pos]
+
+    # 构造一条干净可追溯的筛选规则供一键排除
+    suggested_filter: dict | None = None
+    if pos == last_pos and keyword_hit is not None:
+        k_idx, k_text = keyword_hit
+        suggested_filter = {
+            "column": k_idx,
+            "column_name": str(df.columns[k_idx]),
+            "operator": "不等于",
+            "value": k_text,
+        }
+    else:
+        # 优先寻找在正常数据行全部非空、而在汇总行及尾部空/备注行均为空的列
+        for idx in range(df.shape[1]):
+            if bool(prev.iloc[:, idx].notna().all()) and bool(df.iloc[pos:, idx].isna().all()):
+                suggested_filter = {
+                    "column": idx,
+                    "column_name": str(df.columns[idx]),
+                    "operator": "非空",
+                    "value": "",
+                }
+                break
+        if suggested_filter is None and numeric_sep_candidate is not None:
+            n_idx, max_prev = numeric_sep_candidate
+            tail_num = pd.to_numeric(df.iloc[pos:, n_idx], errors="coerce")
+            if bool((tail_num.isna() | (tail_num > max_prev)).all()):
+                suggested_filter = {
+                    "column": n_idx,
+                    "column_name": str(df.columns[n_idx]),
+                    "operator": "<=",
+                    "value": f"{max_prev:g}",
+                }
+        if suggested_filter is None and keyword_hit is not None:
+            k_idx, k_text = keyword_hit
+            suggested_filter = {
+                "column": k_idx,
+                "column_name": str(df.columns[k_idx]),
+                "operator": "不等于",
+                "value": k_text,
+            }
+
+    row_no = pos + 1
+    if sum_match_cols >= 3:
+        tail_note = f"（其后另有 {last_pos - pos} 行）" if pos < last_pos else ""
+        reason = (
+            f"检测到末尾第 {row_no} 行{tail_note}疑似 Excel 合计/汇总行（{sum_match_cols} 列数值约等于前 {pos} 行之和），"
+            "若不排除会导致 Pearson 相关系数 r 虚高至 1.000。"
+        )
+    else:
+        assert keyword_hit is not None
+        reason = f"检测到末尾第 {row_no} 行包含汇总标记「{keyword_hit[1]}」，若不排除会影响统计分析结果。"
+
+    return {
+        "rows": [row_no],
+        "sum_match_cols": sum_match_cols,
+        "reason": reason,
+        "suggested_filter": suggested_filter,
+    }
+
+
 def list_columns(file, sheet=None, *, header_row: int = 1) -> list[dict]:
     """列出所有列及有效数值个数，供 GUI/CLI 选择。"""
     df = read_sheet(file, sheet, header_row=header_row)
@@ -221,8 +357,9 @@ def _extract_columns(
     filters=None,
     dataframe: pd.DataFrame | None = None,
     header_row: int = 1,
+    align_rows: bool = True,
 ) -> list[tuple[str, np.ndarray]]:
-    """读取所选列，并按行对齐（多列分析时成对剔除缺失值）。
+    """读取所选列；``align_rows=True`` 时按行成对剔除缺失值，``False`` 时按列独立保留全部有效值。
 
     ``kinds`` 指定每列类型（``"numeric"`` / ``"category"``），默认全部数值。
     分类列保留为字符串数组（用于方差分析的分组列等）。
@@ -268,15 +405,25 @@ def _extract_columns(
     if empty:
         raise AnalysisError(f"列 {'、'.join(repr(name) for name in empty)} 没有有效数据")
 
-    paired = numeric.dropna(how="any")
-    if paired.empty:
-        raise AnalysisError(
-            "所选列没有同时有效的数值行：已按行对齐剔除缺失值，但没有剩余可用数据"
-        )
+    if align_rows:
+        paired = numeric.dropna(how="any")
+        if paired.empty:
+            raise AnalysisError(
+                "所选列没有同时有效的数值行：已按行对齐剔除缺失值，但没有剩余可用数据"
+            )
+        resolved = []
+        for i, kind in enumerate(kinds):
+            column_values = paired.iloc[:, i]
+            if kind == "category":
+                array = column_values.astype(str).to_numpy(dtype=object)
+            else:
+                array = column_values.to_numpy(dtype=float)
+            resolved.append((names[i], array))
+        return resolved
 
     resolved = []
     for i, kind in enumerate(kinds):
-        column_values = paired.iloc[:, i]
+        column_values = numeric.iloc[:, i].dropna()
         if kind == "category":
             array = column_values.astype(str).to_numpy(dtype=object)
         else:
@@ -397,7 +544,10 @@ def run_analysis(
         row_filters,
         dataframe=dataframe,
         header_row=header_row,
+        align_rows=spec.align_rows,
     )
+    sizes = [int(arr.size) for _, arr in resolved]
+    effective_n = sizes[0] if len(set(sizes)) <= 1 else int(sum(sizes))
     named_columns: dict[str, np.ndarray] = {}
     for name, values in resolved:
         key = name
@@ -419,8 +569,16 @@ def run_analysis(
     start_time = time.perf_counter()
     engine_bridge = bridge
     bridge_created = False
+    engine_name = "Minitab COM" if spec.engine == "minitab" else "Python"
+    col_summary = "、".join(clean_label(name) or name for name, _ in resolved)
+    log_progress(
+        log,
+        "分析",
+        f"开始执行「{spec.label}」[{engine_name}] · 列：{col_summary}（n={effective_n:,}，α={float(alpha):g}）",
+    )
     try:
         if spec.engine == "minitab" and engine_bridge is None:
+            log_progress(log, "Minitab", "正在启动 Minitab COM 引擎…")
             engine_bridge = MinitabBridge(visible=visible)
             bridge_created = True
 
@@ -450,7 +608,7 @@ def run_analysis(
             "sheet": str(sheet) if sheet is not None else "",
             "header_row": header_row,
             "columns": [name for name, _ in resolved],
-            "n": int(resolved[0][1].size),
+            "n": effective_n,
             "row_filters": list(row_filters or []),
         },
         "alpha": float(alpha),
@@ -470,6 +628,7 @@ def run_analysis(
         result["raw_log"] = str(raw_path)
 
     if interpret:
+        log_progress(log, "解读", f"正在生成「{spec.label}」的统计解读与建议…")
         try:
             result["interpretation"] = interpret_module.build_interpretation(result)
         except Exception as exc:  # noqa: BLE001 - 解读失败不影响分析结果
@@ -482,12 +641,9 @@ def run_analysis(
     result["report_md"] = str(run_dir / "report.md")
     result["result_json"] = str(run_dir / "result.json")
 
-    log.info(
-        "分析完成：%s | %s | n=%s | %.2fs | %s",
-        spec.label,
-        "、".join(result["input"]["columns"]),
-        result["input"]["n"],
-        duration,
-        run_dir,
+    log_progress(
+        log,
+        "完成",
+        f"「{spec.label}」执行完成（n={result['input']['n']:,}，图表 {len(result['charts'])} 张，耗时 {duration:.2f}s）→ {run_dir}",
     )
     return result

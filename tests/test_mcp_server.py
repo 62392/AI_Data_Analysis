@@ -256,6 +256,40 @@ class TestAnalysisTools(unittest.TestCase):
             self.assertIn("方法甲", methods)
             self.assertIn("方法乙", methods)
 
+    def test_profile_data_and_smart_analyze_auto_excludes_summary_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "dirty_process.csv"
+            rows = [
+                {"周": f"W{i}", "氨气流量": 7.0 + 0.1 * i, "混合器速度": 60.0 - 0.8 * i, "CT": 5.5 + 0.09 * i}
+                for i in range(1, 21)
+            ]
+            rows.append(
+                {
+                    "周": None,
+                    "氨气流量": sum(r["氨气流量"] for r in rows),
+                    "混合器速度": sum(r["混合器速度"] for r in rows),
+                    "CT": sum(r["CT"] for r in rows),
+                }
+            )
+            pd.DataFrame(rows).to_csv(csv_path, index=False, encoding="utf-8-sig")
+
+            prof = _payload(mcp_server.profile_data(str(csv_path)))
+            self.assertTrue(prof["ok"], prof)
+            self.assertIsNotNone(prof["summary_row_alert"])
+
+            smart = _payload(
+                mcp_server.smart_analyze(
+                    file=str(csv_path),
+                    target="CT",
+                    factors=["氨气流量", "混合器速度"],
+                    out_root=str(Path(tmp) / "reports"),
+                )
+            )
+            self.assertTrue(smart["ok"], smart)
+            self.assertIsNotNone(smart["auto_excluded_summary_row"])
+            self.assertEqual(smart["result"]["input"]["n"], 20)
+            self.assertGreaterEqual(len(smart["result"]["charts"]), 2)
+
 
 @unittest.skipUnless(MCP_AVAILABLE, "未安装 mcp 客户端")
 class TestMCPProtocol(unittest.IsolatedAsyncioTestCase):

@@ -203,6 +203,49 @@ class TestScreenerAndPlanExecutor(unittest.TestCase):
             self.assertTrue(screen["ok"], screen)
             self.assertIn("机台", screen["result"]["conclusion"])
 
+    def test_duplicate_cleaned_column_names_do_not_collide_in_charts(self):
+        df = pd.DataFrame(
+            {
+                "氨气\n流量": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                "氨气流量": [2.0, 3.0, 5.0, 4.0, 6.0, 7.0],
+                "CT": [10.0, 12.0, 15.0, 14.0, 18.0, 20.0],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            res = explorer.screen_factors(df, 2, [0, 1], chart_dir=tdir, make_charts=True)
+            self.assertEqual(len(res["ranking"]), 2)
+            self.assertTrue(Path(res["charts"][0]).is_file())
+            heatmap_path = explorer.render_standalone_chart(
+                df,
+                {"id": "corr_heatmap", "config": {"columns": [2, 0, 1]}},
+                tdir,
+            )
+            self.assertIsNotNone(heatmap_path)
+            self.assertTrue(Path(heatmap_path).is_file())
+
+    def test_recommend_plan_auto_checks_multireg_for_pure_numeric_factors_and_warns_summary_row(self):
+        rng = np.random.default_rng(11)
+        df = pd.DataFrame(
+            {
+                "流量": rng.normal(7.5, 0.3, 25),
+                "速度": rng.normal(9800, 80, 25),
+                "温度": rng.normal(78, 0.8, 25),
+                "CT": rng.normal(5.9, 0.2, 25),
+            }
+        )
+        plan = planner.recommend_plan(df, target_col=3, factor_cols=[0, 1, 2])
+        by_id = {a["id"]: a for a in plan["analyses"]}
+        self.assertIn("多元线性回归", by_id)
+        self.assertTrue(by_id["多元线性回归"]["recommended"])
+
+        # 若末尾混入 SUM 行，screen_factors 自动输出数据质量预警
+        sum_row = pd.DataFrame([df.sum(numeric_only=True)])
+        df_dirty = pd.concat([df, sum_row], ignore_index=True)
+        screened = explorer.screen_factors(df_dirty, 3, [0, 1, 2], make_charts=False)
+        self.assertIn("数据质量预警", screened["metrics"])
+        self.assertIn("【数据预警】", screened["conclusion"])
+
 
 if __name__ == "__main__":
     unittest.main()

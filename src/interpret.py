@@ -646,11 +646,55 @@ def _doe_rule(result, metrics):
     return {"summary": summary, "highlights": highlights, "advice": advice}
 
 
+def _multiple_regression_rule(result, metrics):
+    alpha = float(result.get("alpha", 0.05))
+    n = _num(metrics, "样本量 N") or result.get("input", {}).get("n")
+    p = _num(metrics, "自变量数")
+    r2 = _num(metrics, "R²")
+    adj_r2 = _num(metrics, "调整 R²")
+    f_p = _num(metrics, "模型 P 值")
+    max_vif = _num(metrics, "最大 VIF")
+    sig_factors = metrics.get("显著因子") or []
+    if sig_factors == ["无"]:
+        sig_factors = []
+
+    sig = _is_significant(f_p, alpha)
+    summary = (
+        f"多元线性回归（N={int(n) if n else '—'}，自变量 {int(p) if p else '—'} 个）："
+        f"R²={_fmt(r2, 4)}，调整 R²={_fmt(adj_r2, 4)}（{_r2_level(r2)}），"
+        f"模型整体{'显著' if sig else '不显著'}（P={_fmt(f_p, 4)}）。"
+    )
+    highlights = []
+    if sig_factors:
+        highlights.append(f"控制其余因子后真正独立显著的驱动因子：{'、'.join(str(s) for s in sig_factors)}")
+    elif sig:
+        highlights.append("模型整体显著但无单一因子显著，通常由自变量之间强共线性互相稀释所致")
+    if r2 is not None and adj_r2 is not None and (r2 - adj_r2) > 0.08:
+        highlights.append(f"调整 R²（{_fmt(adj_r2, 4)}）明显低于 R²（{_fmt(r2, 4)}），模型中存在冗余不显著自变量")
+    if max_vif is not None:
+        if max_vif >= 10.0:
+            highlights.append(f"最大方差膨胀因子 VIF = {_fmt(max_vif, 3)} ≥ 10，自变量间存在严重多重共线性")
+        elif max_vif >= 5.0:
+            highlights.append(f"最大方差膨胀因子 VIF = {_fmt(max_vif, 3)} ≥ 5，自变量间存在中度多重共线性")
+        else:
+            highlights.append(f"最大 VIF = {_fmt(max_vif, 3)} < 5，自变量间共线性风险可控")
+
+    advice = [
+        "对比单因子相关筛查与多元回归结果：单因子显著但在多元回归中不显著的因子，往往只是与核心因子联动的伴随变量。",
+    ]
+    if max_vif is not None and max_vif >= 5.0:
+        advice.append("建议剔除高 VIF 且业务上从属的冗余变量后重新拟合精简回归模型，使偏回归系数更稳健。")
+    else:
+        advice.append("可围绕独立显著因子安排受控试验（DOE）或制定工艺窗口控制限。")
+    return {"summary": summary, "highlights": highlights, "advice": advice}
+
+
 _RULES = {
     "描述性统计": _describe_rule,
     "正态性检验": _normality_rule,
     "相关性分析": _correlation_rule,
     "回归分析": _regression_rule,
+    "多元线性回归": _multiple_regression_rule,
     "单样本 t 检验": _one_sample_t_rule,
     "双样本 t 检验": _two_sample_t_rule,
     "配对 t 检验": _paired_t_rule,
