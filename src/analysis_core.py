@@ -5,11 +5,13 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import contextmanager
 import logging
 import math
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Sequence
@@ -23,6 +25,7 @@ from . import report
 from .common import clean_label, log_progress, now_iso
 from .methods import METHODS, MethodSpec, get_method
 from .mtb_bridge import BridgeError, MinitabBridge
+from .progress import ProgressCallback, TaskCancelled, TaskProgress
 from .python_bridge import PythonStatsBridge
 
 log = logging.getLogger(__name__)
@@ -32,8 +35,65 @@ class AnalysisError(RuntimeError):
     """分析流程中的业务错误（可直接展示给用户）。"""
 
 
+# 用户主动取消任务时抛出（与 ``src.progress.TaskCancelled`` 为同一类型）
+AnalysisCancelled = TaskCancelled
+
+
 _CSV_SHEET_NAME = "CSV"
 _CSV_ENCODINGS = ("utf-8-sig", "gb18030", "gbk", "latin1")
+
+# 线程安全的读表 LRU 缓存：按 (规范路径, mtime_ns, 文件大小, sheet, header_row) 键控，
+# 磁盘文件一旦改动（mtime 或 size 变化）自动失效；命中时返回深拷贝隔离调用方修改。
+_SHEET_CACHE_MAXSIZE = 16
+_SHEET_LIST_CACHE_MAXSIZE = 32
+_SHEET_CACHE_LOCK = threading.RLock()
+_SHEET_CACHE: OrderedDict[tuple[str, int, int, str | int, int], pd.DataFrame] = OrderedDict()
+_SHEET_LIST_CACHE: OrderedDict[tuple[str, int, int], tuple[str, ...]] = OrderedDict()
+_SHEET_CACHE_STATS = {"hits": 0, "misses": 0, "sheet_list_hits": 0, "sheet_list_misses": 0}
+
+
+def _file_cache_signature(file) -> tuple[str, int, int] | None:
+    """获取文件缓存签名 (规范绝对路径, mtime_ns, size)；非路径或文件不存在时返回 None。"""
+    if not isinstance(file, (str, Path)):
+        return None
+    try:
+        resolved = Path(file).resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    return (str(resolved), int(st.st_mtime_ns), int(st.st_size))
+
+
+def clear_sheet_cache() -> None:
+    """清空工作表列表与数据表读取缓存，并重置统计计数。"""
+    with _SHEET_CACHE_LOCK:
+        _SHEET_CACHE.clear()
+        _SHEET_LIST_CACHE.clear()
+        for key in _SHEET_CACHE_STATS:
+            _SHEET_CACHE_STATS[key] = 0
+
+
+def sheet_cache_info() -> dict[str, int]:
+    """返回当前读表缓存命中/未命中统计与条目数。"""
+    with _SHEET_CACHE_LOCK:
+        return {
+            "hits": _SHEET_CACHE_STATS["hits"],
+            "misses": _SHEET_CACHE_STATS["misses"],
+            "currsize": len(_SHEET_CACHE),
+            "maxsize": _SHEET_CACHE_MAXSIZE,
+            "sheet_list_hits": _SHEET_CACHE_STATS["sheet_list_hits"],
+            "sheet_list_misses": _SHEET_CACHE_STATS["sheet_list_misses"],
+            "sheet_list_currsize": len(_SHEET_LIST_CACHE),
+            "sheet_list_maxsize": _SHEET_LIST_CACHE_MAXSIZE,
+        }
+
+
+def _cache_put(cache: OrderedDict, key, value, maxsize: int) -> None:
+    if key in cache:
+        cache.move_to_end(key)
+    cache[key] = value
+    while len(cache) > maxsize:
+        cache.popitem(last=False)
 
 
 def _is_csv(file) -> bool:
@@ -72,39 +132,88 @@ def list_sheets(file) -> list[str]:
         if not Path(file).exists():
             raise AnalysisError(f"找不到数据文件：{file}")
         return [_CSV_SHEET_NAME]
+    sig = _file_cache_signature(file)
+    if sig is not None:
+        with _SHEET_CACHE_LOCK:
+            cached = _SHEET_LIST_CACHE.get(sig)
+            if cached is not None:
+                _SHEET_LIST_CACHE.move_to_end(sig)
+                _SHEET_CACHE_STATS["sheet_list_hits"] += 1
+                return list(cached)
+            _SHEET_CACHE_STATS["sheet_list_misses"] += 1
     try:
         with pd.ExcelFile(file, engine="openpyxl") as excel:
-            return list(excel.sheet_names)
+            sheets = tuple(excel.sheet_names)
     except FileNotFoundError as exc:
         raise AnalysisError(f"找不到 Excel 文件：{file}") from exc
     except Exception as exc:  # noqa: BLE001
         raise AnalysisError(f"读取 Excel 失败：{type(exc).__name__}: {exc}") from exc
+    if sig is not None:
+        with _SHEET_CACHE_LOCK:
+            _cache_put(_SHEET_LIST_CACHE, sig, sheets, _SHEET_LIST_CACHE_MAXSIZE)
+    return list(sheets)
 
 
-def read_sheet(file, sheet=None, *, header_row: int = 1) -> pd.DataFrame:
-    header_idx = _normalize_header_row(header_row) - 1
-    if _is_csv(file):
-        if sheet not in (None, "", 0, _CSV_SHEET_NAME):
-            raise AnalysisError(
-                f"CSV 文件只包含单一数据表（可用工作表：{_CSV_SHEET_NAME}），收到：{sheet!r}"
-            )
-        return _read_csv(file, header_row=header_idx + 1)
-    try:
-        return pd.read_excel(
-            file,
-            sheet_name=sheet if sheet is not None else 0,
-            header=header_idx,
-            engine="openpyxl",
-        )
-    except FileNotFoundError as exc:
-        raise AnalysisError(f"找不到 Excel 文件：{file}") from exc
-    except ValueError as exc:
-        sheets = list_sheets(file)
+def read_sheet(file, sheet=None, *, header_row: int = 1, use_cache: bool = True) -> pd.DataFrame:
+    header_num = _normalize_header_row(header_row)
+    header_idx = header_num - 1
+    is_csv = _is_csv(file)
+    if is_csv and sheet not in (None, "", 0, _CSV_SHEET_NAME):
         raise AnalysisError(
-            f"工作表 {sheet!r} 不存在。可用工作表：{'、'.join(sheets)}"
-        ) from exc
-    except Exception as exc:  # noqa: BLE001
-        raise AnalysisError(f"读取 Excel 失败：{type(exc).__name__}: {exc}") from exc
+            f"CSV 文件只包含单一数据表（可用工作表：{_CSV_SHEET_NAME}），收到：{sheet!r}"
+        )
+
+    sig = _file_cache_signature(file) if use_cache else None
+    cache_key: tuple[str, int, int, str | int, int] | None = None
+    if sig is not None:
+        if is_csv:
+            sheet_key: str | int = _CSV_SHEET_NAME
+        elif sheet is None or sheet == 0:
+            with _SHEET_CACHE_LOCK:
+                known_sheets = _SHEET_LIST_CACHE.get(sig)
+            sheet_key = known_sheets[0] if known_sheets else 0
+        elif isinstance(sheet, int):
+            with _SHEET_CACHE_LOCK:
+                known_sheets = _SHEET_LIST_CACHE.get(sig)
+            if known_sheets and 0 <= sheet < len(known_sheets):
+                sheet_key = known_sheets[sheet]
+            else:
+                sheet_key = sheet
+        else:
+            sheet_key = str(sheet)
+        cache_key = (sig[0], sig[1], sig[2], sheet_key, header_num)
+        with _SHEET_CACHE_LOCK:
+            cached_df = _SHEET_CACHE.get(cache_key)
+            if cached_df is not None:
+                _SHEET_CACHE.move_to_end(cache_key)
+                _SHEET_CACHE_STATS["hits"] += 1
+                return cached_df.copy(deep=True)
+            _SHEET_CACHE_STATS["misses"] += 1
+
+    if is_csv:
+        df = _read_csv(file, header_row=header_num)
+    else:
+        try:
+            df = pd.read_excel(
+                file,
+                sheet_name=sheet if sheet is not None else 0,
+                header=header_idx,
+                engine="openpyxl",
+            )
+        except FileNotFoundError as exc:
+            raise AnalysisError(f"找不到 Excel 文件：{file}") from exc
+        except ValueError as exc:
+            sheets = list_sheets(file)
+            raise AnalysisError(
+                f"工作表 {sheet!r} 不存在。可用工作表：{'、'.join(sheets)}"
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise AnalysisError(f"读取 Excel 失败：{type(exc).__name__}: {exc}") from exc
+
+    if cache_key is not None:
+        with _SHEET_CACHE_LOCK:
+            _cache_put(_SHEET_CACHE, cache_key, df.copy(deep=True), _SHEET_CACHE_MAXSIZE)
+    return df
 
 
 def suggest_header_row(df: pd.DataFrame, current_header_row: int = 1, max_scan: int = 8) -> int | None:
@@ -351,6 +460,28 @@ def _resolve_column(df: pd.DataFrame, column) -> int:
     )
 
 
+def _expand_column_kinds(kinds, n: int) -> list[str]:
+    """展开列类型定义；支持单个以 ``*`` 结尾的变长前缀（如 ``("auto*", "numeric")``）。"""
+    if not kinds:
+        return ["numeric"] * n
+    items = [str(k) for k in kinds]
+    starred = [i for i, k in enumerate(items) if k.endswith("*")]
+    if len(starred) == 1:
+        pos = starred[0]
+        base = items[pos][:-1] or "numeric"
+        repeat = n - (len(items) - 1)
+        if repeat < 0:
+            raise AnalysisError(
+                f"方法列类型定义数量 {len(items)} 与所选列数 {n} 不一致"
+            )
+        return items[:pos] + [base] * repeat + items[pos + 1 :]
+    if len(items) != n:
+        raise AnalysisError(
+            f"方法列类型定义数量 {len(items)} 与所选列数 {n} 不一致"
+        )
+    return items
+
+
 def _extract_columns(
     file,
     sheet,
@@ -363,8 +494,8 @@ def _extract_columns(
 ) -> list[tuple[str, np.ndarray]]:
     """读取所选列；``align_rows=True`` 时按行成对剔除缺失值，``False`` 时按列独立保留全部有效值。
 
-    ``kinds`` 指定每列类型（``"numeric"`` / ``"category"``），默认全部数值。
-    分类列保留为字符串数组（用于方差分析的分组列等）。
+    ``kinds`` 指定每列类型（``"numeric"`` / ``"category"`` / ``"auto"``，支持变长 ``"auto*"``），
+    默认全部数值。分类列保留为字符串数组（用于方差分析、混合回归等）。
     """
     source_df = (
         dataframe
@@ -381,21 +512,29 @@ def _extract_columns(
         indices.append(index)
         names.append(str(df.columns[index]))
 
-    if not kinds:
-        kinds = ["numeric"] * len(indices)
-    kinds = list(kinds)
-    if len(kinds) != len(indices):
-        raise AnalysisError(
-            f"方法列类型定义数量 {len(kinds)} 与所选列数 {len(indices)} 不一致"
-        )
-
+    raw_kinds = _expand_column_kinds(kinds, len(indices))
+    resolved_kinds: list[str] = []
     data = {}
-    for i, (index, kind) in enumerate(zip(indices, kinds)):
+    for i, (index, kind) in enumerate(zip(indices, raw_kinds)):
         series = df.iloc[:, index]
-        if kind == "category":
-            data[f"col{i}"] = series.astype("string")
+        if kind == "auto":
+            if pd.api.types.is_bool_dtype(series):
+                eff_kind = "category"
+            else:
+                non_null = int(series.notna().sum())
+                num_s = pd.to_numeric(series, errors="coerce")
+                valid_num = int(num_s.notna().sum())
+                eff_kind = "numeric" if (valid_num > 0 and valid_num >= non_null * 0.5) else "category"
+        else:
+            eff_kind = kind
+        resolved_kinds.append(eff_kind)
+        if eff_kind == "category":
+            cat_s = series.astype("string")
+            data[f"col{i}"] = cat_s.mask(cat_s.str.strip() == "", pd.NA)
         else:
             data[f"col{i}"] = pd.to_numeric(series, errors="coerce")
+
+    kinds = resolved_kinds
 
     numeric = pd.DataFrame(data)
 
@@ -582,8 +721,15 @@ def run_analysis(
     dataframe: pd.DataFrame | None = None,
     header_row: int = 1,
     engine_mode: str | None = None,
+    progress_callback: ProgressCallback | None = None,
+    cancel_event=None,
 ) -> dict:
     """执行一次完整分析：读数据 → 调用引擎 → 出图 → 生成报告目录。
+
+    参数 ``progress_callback(percent, message)`` / ``cancel_event``
+    ------------------------------------------------------------
+    - 可选的进度回调（0–100）与 ``threading.Event``；
+    - 取消为协作式：在各阶段边界检查，触发后清理报告目录并抛出 ``AnalysisCancelled``。
 
     参数 ``bridge`` / ``keep_bridge``
     --------------------------------
@@ -593,6 +739,8 @@ def run_analysis(
     - 需要在一个 Minitab 会话里连续跑多次分析时，传 ``keep_bridge=True``。
     """
     spec: MethodSpec = get_method(method)
+    progress = TaskProgress(progress_callback, cancel_event)
+    progress.update(2, f"正在校验「{spec.label}」参数…")
     if not 0.0 < float(alpha) < 1.0:
         raise AnalysisError(f"显著性水平 α 必须在 (0, 1) 之间，当前为 {alpha}")
 
@@ -638,6 +786,7 @@ def run_analysis(
         raise AnalysisError(f"方法 {spec.label} 缺少必需参数：{labels}")
 
     header_row = _normalize_header_row(header_row)
+    progress.update(5, "正在提取分析列数据…")
     resolved = _extract_columns(
         file,
         sheet,
@@ -659,6 +808,7 @@ def run_analysis(
             suffix += 1
         named_columns[key] = values
 
+    progress.update(12, "数据准备完成，正在启动统计引擎…")
     run_dir = report.new_run_dir(out_root or REPORTS_DIR)
     ctx = {
         "alpha": float(alpha),
@@ -684,7 +834,13 @@ def run_analysis(
                 "分析",
                 f"开始执行「{spec.label}」[{used_engine}] · 列：{col_summary}（n={effective_n:,}，α={float(alpha):g}）",
             )
+            progress.update(25, f"正在执行「{spec.label}」[{used_engine}]…")
             payload = spec.runner(engine_bridge, named_columns, ctx)
+            progress.update(80, "统计计算完成，正在整理结果…")
+    except TaskCancelled:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        log_progress(log, "取消", f"「{spec.label}」已被用户取消，已清理未完成的报告目录", level=logging.WARNING)
+        raise
     except BridgeError as exc:
         shutil.rmtree(run_dir, ignore_errors=True)
         raise AnalysisError(str(exc)) from exc
@@ -718,12 +874,14 @@ def run_analysis(
         "duration_sec": round(duration, 2),
     }
 
+    progress.update(88, "正在生成统计解读与报告文件…", check=False)
     finalize_run_result(
         result,
         run_dir,
         raw_text=payload.get("raw") or None,
         interpret=interpret,
     )
+    progress.update(100, f"「{spec.label}」完成", check=False)
 
     log_progress(
         log,

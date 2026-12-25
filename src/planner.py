@@ -571,18 +571,35 @@ def recommend_plan(
                 reason="检测到 2 水平因子结构，可计算主效应、二阶交互与曲率",
             )
 
-        # 若包含 >=2 个非常数数值因子且样本量充足，提供多元线性回归（剔除共线性伪显著因子）
-        valid_num_factors = [i for i in numeric_factors if profile_by_idx[i]["n_unique"] >= 2][:15]
-        if len(valid_num_factors) >= 2 and target_info["non_null"] > len(valid_num_factors) + 2:
-            rec_multireg = bool(goals.get("correlation") or (not cat_factors and not is_doe_structure))
+        # 若包含 >=2 个有效自变量（支持数值 + 分类混合 GLM/ANCOVA 建模）且样本量充足，提供多元线性回归
+        valid_num_factors = [i for i in numeric_factors if profile_by_idx[i]["n_unique"] >= 2]
+        valid_cat_factors = [i for i in cat_factors if 2 <= profile_by_idx[i]["n_unique"] <= 12]
+        valid_reg_set = set(valid_num_factors) | set(valid_cat_factors)
+        valid_reg_factors = [i for i in factor_cols if i in valid_reg_set][:15]
+        est_terms = sum(
+            1 if i in set(valid_num_factors) else max(1, int(profile_by_idx[i]["n_unique"]) - 1)
+            for i in valid_reg_factors
+        )
+        if (
+            len(valid_reg_factors) >= 2
+            and len(valid_num_factors) >= 1
+            and target_info["non_null"] > est_terms + 2
+        ):
+            has_mixed_cat = any(i in set(valid_cat_factors) for i in valid_reg_factors)
+            rec_multireg = bool(goals.get("correlation") or (not is_doe_structure and not goals.get("msa")))
+            reg_label = (
+                "多元线性回归（GLM 数值+分类混合建模 + VIF 诊断）"
+                if has_mixed_cat
+                else "多元线性回归（联合显著性 + VIF 共线性诊断）"
+            )
             add_analysis(
                 "多元线性回归",
-                "多元线性回归（联合显著性 + VIF 共线性诊断）",
+                reg_label,
                 kind="method",
                 engine="python",
-                columns=valid_num_factors + [target_col],
+                columns=valid_reg_factors + [target_col],
                 recommended=rec_multireg,
-                reason="联合拟合多个数值因子并计算 VIF，区分真正独立显著因子与共线性伴随变量",
+                reason="联合拟合数值与分类因子（自动 Dummy 编码 + Type II 偏 F + VIF），剔除共线性伴随变量",
             )
 
         # 若恰有 2 个分类因子 + 数值 Y，提供 Gage R&R 选项

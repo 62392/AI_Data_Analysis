@@ -31,6 +31,7 @@ from . import report
 from .common import clean_label, fmt_num, log_progress, now_iso
 from .methods import get_method
 from .mtb_bridge import MinitabBridge
+from .progress import ProgressCallback, TaskCancelled, TaskProgress
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +42,26 @@ def _p_str(p: float) -> str:
     if p < 0.001:
         return "<0.001"
     return f"{p:.4g}"
+
+
+def _benjamini_hochberg(p_values: list[float]) -> list[float]:
+    """Benjamini-Hochberg (1995) step-up FDR 校正，返回与输入等长的 q 值列表（[0, 1]）。"""
+    m = len(p_values)
+    if m == 0:
+        return []
+    raw = np.array(
+        [float(np.clip(p, 0.0, 1.0)) if np.isfinite(float(p)) else 1.0 for p in p_values],
+        dtype=float,
+    )
+    order = np.argsort(raw, kind="mergesort")
+    ranked = raw[order]
+    ranks = np.arange(1, m + 1, dtype=float)
+    adjusted = ranked * (float(m) / ranks)
+    adjusted = np.minimum.accumulate(adjusted[::-1])[::-1]
+    adjusted = np.clip(adjusted, 0.0, 1.0)
+    out = np.empty(m, dtype=float)
+    out[order] = adjusted
+    return [float(v) for v in out]
 
 
 def _extract_groups(
@@ -186,10 +207,23 @@ def screen_factors(
         )
 
     ranking.sort(key=lambda item: (float(item["p_value"]), -float(item["effect_val"])))
+    fdr_values = _benjamini_hochberg([float(item["p_value"]) for item in ranking])
+    for item, q_val in zip(ranking, fdr_values):
+        item["p_fdr"] = q_val
+        item["fdr_significant"] = bool(q_val <= alpha)
+
     sig_items = [item for item in ranking if item["significant"]]
+    fdr_sig_items = [item for item in ranking if item["fdr_significant"]]
+    marginal_items = [item for item in ranking if item["significant"] and not item["fdr_significant"]]
 
     table_rows = []
     for rank, item in enumerate(ranking, start=1):
+        if item["fdr_significant"]:
+            sig_label = "显著（FDR 通过）" if len(ranking) >= 2 else "显著"
+        elif item["significant"]:
+            sig_label = "边缘显著（仅原始 P≤α）"
+        else:
+            sig_label = "不显著"
         table_rows.append(
             [
                 rank,
@@ -199,15 +233,16 @@ def screen_factors(
                 item["n"],
                 item["stat_text"],
                 _p_str(item["p_value"]),
+                _p_str(item["p_fdr"]),
                 item["effect_text"],
-                "显著" if item["significant"] else "不显著",
+                sig_label,
             ]
         )
 
     tables = [
         {
             "title": f"多因子关键原因筛查表（目标：{target_name}，α={alpha}）",
-            "columns": ["排名", "候选因子", "类型", "自动选用方法", "样本量", "统计量", "P 值", "效应量", "显著性"],
+            "columns": ["排名", "候选因子", "类型", "自动选用方法", "样本量", "统计量", "P 值", "FDR 校正 P", "效应量", "显著性"],
             "rows": table_rows,
         }
     ]
@@ -217,6 +252,7 @@ def screen_factors(
         "目标变量": target_name,
         "评估因子数": len(ranking),
         "显著因子数": len(sig_items),
+        "FDR 显著因子数": len(fdr_sig_items),
         "最关键因子": f"{top['factor']}（P={_p_str(top['p_value'])}，{top['effect_text']}）",
         "显著因子排序": [
             f"{item['factor']}（P={_p_str(item['p_value'])}，{item['effect_text']}）"
@@ -224,6 +260,12 @@ def screen_factors(
         ]
         or ["无"],
     }
+    if marginal_items:
+        metrics["多重检验提示"] = (
+            f"共检验 {len(ranking)} 个因子：原始 P≤{alpha:g} 有 {len(sig_items)} 个，"
+            f"经 BH-FDR 校正后保留 {len(fdr_sig_items)} 个稳健显著因子"
+            f"（边缘显著需防假阳性：{'、'.join(it['factor'] for it in marginal_items)}）"
+        )
     if skipped:
         metrics["跳过因子"] = skipped
 
@@ -238,6 +280,20 @@ def screen_factors(
             f"「{target_name}」的因子：{top_names}。"
             f"其中影响力最强的是「{top['factor']}」（{top['method_short']}，P={_p_str(top['p_value'])}，{top['effect_text']}）。"
         )
+        if len(ranking) >= 2:
+            if not marginal_items:
+                conclusion += f" 经 Benjamini-Hochberg（FDR）多重检验校正后，上述 {len(fdr_sig_items)} 个因子全部保持显著（q ≤ {alpha:g}）。"
+            elif fdr_sig_items:
+                conclusion += (
+                    f" 经 Benjamini-Hochberg（FDR）多重检验校正后，稳健显著因子为 {len(fdr_sig_items)} 个"
+                    f"（{'、'.join(it['factor'] for it in fdr_sig_items[:5])}）；"
+                    f"{'、'.join(it['factor'] for it in marginal_items)} 仅原始 P≤{alpha:g}（FDR q>{alpha:g}），需警惕多重比较假阳性。"
+                )
+            else:
+                conclusion += (
+                    f" 注意：经 Benjamini-Hochberg（FDR）多重检验校正后，尚无因子满足 q ≤ {alpha:g}，"
+                    "提示单因子边缘显著可能源于多重比较随机波动，建议补充样本复核。"
+                )
     else:
         conclusion = (
             f"在 α={alpha} 下，{len(ranking)} 个候选因子均未表现出对「{target_name}」的统计显著影响"
@@ -565,8 +621,15 @@ def execute_plan(
     intent_text: str = "",
     header_row: int = 1,
     engine_mode: str | None = None,
+    progress_callback: ProgressCallback | None = None,
+    cancel_event=None,
 ) -> dict:
-    """统一执行用户勾选的多项分析与自由图表，合并输出一套完整报告。"""
+    """统一执行用户勾选的多项分析与自由图表，合并输出一套完整报告。
+
+    ``progress_callback(percent, message)`` 按步骤上报 0–100 进度；``cancel_event`` 被置位后，
+    在下一个步骤边界停止执行、清理报告目录并抛出 ``TaskCancelled``。
+    """
+    progress = TaskProgress(progress_callback, cancel_event)
     if not selected_analyses and not selected_charts:
         raise core.AnalysisError("请至少勾选一项分析方法或一张图表再执行")
     if not 0.0 < float(alpha) < 1.0:
@@ -575,6 +638,7 @@ def execute_plan(
     scoped_df = core.apply_row_filters(df, row_filters)
     if scoped_df.empty:
         raise core.AnalysisError("筛选条件没有匹配的数据行")
+    progress.update(3, "数据范围已就绪，正在准备统计引擎…")
 
     run_dir = report.new_run_dir(out_root or REPORTS_DIR)
     chart_dir = run_dir / "charts"
@@ -609,6 +673,7 @@ def execute_plan(
 
     total_analyses = len(selected_analyses)
     total_charts = len(selected_charts)
+    total_units = total_analyses + total_charts
     selected_chart_ids = {c.get("id") for c in selected_charts}
     # 当调用方显式勾选独立图表清单时，遵循用户对 screening_pareto 的勾选状态；
     # 当 selected_charts 为空（如 MCP screen_factors 单独调用）时默认产出筛查图。
@@ -628,6 +693,7 @@ def execute_plan(
             engine_mode=engine_mode,
         ) as (shared_bridge, minitab_engine_label):
             single_analysis = len(selected_analyses) == 1
+            progress.update(8, f"统计引擎已就绪（{minitab_engine_label}）")
 
             for step_idx, item in enumerate(selected_analyses, start=1):
                 item_id = item["id"]
@@ -642,6 +708,10 @@ def execute_plan(
 
                 step_t0 = time.perf_counter()
                 step_engine = minitab_engine_label if item.get("engine") == "minitab" else "Python"
+                progress.update(
+                    progress.span(10, 90, step_idx - 1, total_units),
+                    f"[分析 {step_idx}/{total_analyses}] 正在执行：{label}…",
+                )
                 log_progress(log, "分析", f"[{step_idx}/{total_analyses}] 正在执行：{label} [{step_engine}]…")
                 try:
                     if kind == "screening":
@@ -728,6 +798,8 @@ def execute_plan(
                         step_highlights.append(f"[因子筛查] {step_metrics.get('最关键因子', '—')}")
                         step_advice.append("优先聚焦显著排序靠前的关键因子做深入回归、分组对比或 DOE 验证。")
 
+                except TaskCancelled:
+                    raise
                 except Exception as exc:  # noqa: BLE001 - 单步失败不影响其余分析与图表
                     log.warning("组合方案步骤「%s」失败：%s", label, exc)
                     step_summaries.append([label, item.get("engine", "—"), "跳过/失败", str(exc)])
@@ -737,6 +809,10 @@ def execute_plan(
             for chart_idx, chart_spec in enumerate(selected_charts, start=1):
                 chart_id = chart_spec.get("id", "")
                 chart_label = chart_spec.get("label") or chart_id
+                progress.update(
+                    progress.span(10, 90, total_analyses + chart_idx - 1, total_units),
+                    f"[图表 {chart_idx}/{total_charts}] 正在生成：{chart_label}…",
+                )
                 # 若因子筛查已生成 screening_pareto.png，避免重复绘制
                 if chart_id == "screening_pareto" and any(
                     Path(p).stem == "screening_pareto" for p in combined_charts
@@ -755,9 +831,17 @@ def execute_plan(
                     if out_path:
                         add_chart_path(out_path)
                         log_progress(log, "图表", f"[{chart_idx}/{total_charts}] 已保存：{Path(out_path).name}")
+                except TaskCancelled:
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     log.warning("独立图表「%s」生成失败：%s", chart_label, exc)
 
+            progress.update(90, "全部步骤完成，正在汇总结果…")
+
+    except TaskCancelled:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        log_progress(log, "取消", "综合方案已被用户取消，已清理未完成的报告目录", level=logging.WARNING)
+        raise
     except Exception:
         shutil.rmtree(run_dir, ignore_errors=True)
         raise
@@ -844,6 +928,7 @@ def execute_plan(
             "llm_text": None,
         }
 
+    progress.update(93, "正在生成综合解读与报告文件…", check=False)
     core.finalize_run_result(
         result,
         run_dir,
@@ -851,6 +936,7 @@ def execute_plan(
         interpret=interpret,
         custom_interpretation=custom_interp,
     )
+    progress.update(100, "综合方案完成", check=False)
     log_progress(
         log,
         "完成",

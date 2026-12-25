@@ -49,6 +49,9 @@ QProgressBar::chunk { background: #0F766E; border-radius: 4px; }
 QPushButton#primaryButton { background: #0F766E; color: white; border: 0; font-weight: 700; padding: 9px 14px; }
 QPushButton#primaryButton:hover { background: #0B5D57; }
 QPushButton#secondaryButton { background: #FFFFFF; }
+QPushButton#cancelTaskButton { background: #FFF5F5; color: #B42318; border: 1px solid #F4C7C3; padding: 3px 11px; min-height: 20px; font-size: 9pt; }
+QPushButton#cancelTaskButton:hover { background: #FEE4E2; border-color: #E8A39C; }
+QPushButton#cancelTaskButton:disabled { color: #C9928C; background: #FBF1F0; }
 QPushButton#miniButton { background: #FFFFFF; padding: 3px 9px; min-height: 22px; font-size: 9pt; border-radius: 5px; }
 QPushButton#miniButton:hover { background: #F1F6FA; border-color: #B7C7D8; }
 QPushButton#miniAccentButton { background: #0F766E; color: #FFFFFF; border: 0; font-weight: 700; padding: 4px 11px; min-height: 22px; font-size: 9pt; border-radius: 5px; }

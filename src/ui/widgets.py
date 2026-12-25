@@ -2,6 +2,8 @@
 """通用桌面 UI 基础控件、轻量表格模型与后台工作线程。"""
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 import pandas as pd
 from PySide6.QtCore import (
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from .. import analysis_core as core
 from ..common import clean_label
+from ..progress import TaskCancelled
 
 
 class NoWheelComboBox(QComboBox):
@@ -128,19 +131,57 @@ class DataFramePreviewModel(QAbstractTableModel):
 class AnalysisSignals(QObject):
     finished = Signal(object)
     failed = Signal(str)
+    progress = Signal(int, str)
+    cancelled = Signal(str)
 
 
-class AnalysisWorker(QRunnable):
-    def __init__(self, kwargs):
+class CancellableWorker(QRunnable):
+    """支持进度上报与协作式取消的后台任务。
+
+    自动向目标函数注入 ``progress_callback`` 与 ``cancel_event`` 关键字参数；
+    进度经 ``signals.progress(int, str)`` 跨线程投递到 UI，
+    取消后发出 ``signals.cancelled`` 而非 ``failed``。
+    """
+
+    cancellable = True
+
+    def __init__(self, function, *args, **kwargs):
         super().__init__()
+        self.function = function
+        self.args = args
         self.kwargs = kwargs
         self.signals = AnalysisSignals()
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    @property
+    def is_cancel_requested(self) -> bool:
+        return self.cancel_event.is_set()
+
+    def _emit_progress(self, percent: int, message: str) -> None:
+        self.signals.progress.emit(int(percent), str(message))
 
     def run(self):
         try:
-            self.signals.finished.emit(core.run_analysis(**self.kwargs))
+            result = self.function(
+                *self.args,
+                progress_callback=self._emit_progress,
+                cancel_event=self.cancel_event,
+                **self.kwargs,
+            )
+        except TaskCancelled as exc:
+            self.signals.cancelled.emit(str(exc))
         except Exception as exc:  # noqa: BLE001
             self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
+        else:
+            self.signals.finished.emit(result)
+
+
+class AnalysisWorker(CancellableWorker):
+    def __init__(self, kwargs):
+        super().__init__(core.run_analysis, **kwargs)
 
 
 class DesignWorker(QRunnable):

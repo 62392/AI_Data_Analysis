@@ -1,0 +1,29 @@
+# 默认自动识别文本文件并统一仓库内换行符为 LF
+* text=auto eol=lf
+
+# Python / 配置 / 文档统一使用 LF，消除 Windows 下 git add 的 LF->CRLF 警告
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.txt text eol=lf
+*.gitattributes text eol=lf
+*.gitignore text eol=lf
+
+# Windows 批处理脚本必须保持 CRLF，防止 cmd.exe 解析中文标签与多行命令错位
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制资产禁止文本换行转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.pdf binary
+*.xlsx binary
+*.xlsm binary
+*.xls binary
+*.docx binary
+*.pptx binary

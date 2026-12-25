@@ -657,14 +657,21 @@ def _multiple_regression_rule(result, metrics):
     sig_factors = metrics.get("显著因子") or []
     if sig_factors == ["无"]:
         sig_factors = []
+    baselines = metrics.get("分类基准水平") or []
+    p_terms = _num(metrics, "回归项数（含虚拟变量）")
 
     sig = _is_significant(f_p, alpha)
+    terms_note = f"（编码后 {int(p_terms)} 项）" if (baselines and p_terms) else ""
     summary = (
-        f"多元线性回归（N={int(n) if n else '—'}，自变量 {int(p) if p else '—'} 个）："
+        f"多元线性回归（N={int(n) if n else '—'}，自变量 {int(p) if p else '—'} 个{terms_note}）："
         f"R²={_fmt(r2, 4)}，调整 R²={_fmt(adj_r2, 4)}（{_r2_level(r2)}），"
         f"模型整体{'显著' if sig else '不显著'}（P={_fmt(f_p, 4)}）。"
     )
     highlights = []
+    if baselines:
+        highlights.append(
+            f"分类自变量已按虚拟变量（Dummy）纳入联合建模（基准水平：{'、'.join(str(b) for b in baselines)}），偏回归系数代表相对基准水平的独立偏移量"
+        )
     if sig_factors:
         highlights.append(f"控制其余因子后真正独立显著的驱动因子：{'、'.join(str(s) for s in sig_factors)}")
     elif sig:
