@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -25,7 +25,8 @@ from PySide6.QtWidgets import (
 
 from .. import explorer, planner
 from ..common import clean_label, log_progress
-from .widgets import CancellableWorker, CheckableFactorList, NoWheelComboBox
+from .icons import vector_icon
+from .widgets import CancellableWorker, CheckableFactorList, NoWheelComboBox, SoftPrimaryButton
 
 log = logging.getLogger("workbench.ui")
 
@@ -37,11 +38,11 @@ class ExplorePanelMixin:
         """构建「智能探索」标签页（顶部意图栏固定 + 中部纵向可滚 + 底部执行按钮固定）。"""
         explore_tab = QWidget()
         explore_outer = QVBoxLayout(explore_tab)
-        explore_outer.setContentsMargins(8, 10, 8, 8)
-        explore_outer.setSpacing(8)
+        explore_outer.setContentsMargins(2, 6, 2, 2)
+        explore_outer.setSpacing(7)
 
         intent_row = QHBoxLayout()
-        intent_row.setSpacing(6)
+        intent_row.setSpacing(7)
         self.intent_edit = QLineEdit()
         self.intent_edit.setMinimumHeight(34)
         self.intent_edit.setMinimumWidth(80)
@@ -49,8 +50,10 @@ class ExplorePanelMixin:
         self.intent_edit.returnPressed.connect(self.apply_intent_plan)
         self.plan_button = QPushButton("智能规划")
         self.plan_button.setObjectName("secondaryButton")
+        self.plan_button.setIcon(vector_icon("wand", "#4338ca", size=13))
+        self.plan_button.setIconSize(QSize(13, 13))
         self.plan_button.setMinimumHeight(34)
-        self.plan_button.setFixedWidth(84)
+        self.plan_button.setFixedWidth(98)
         self.plan_button.setEnabled(False)
         self.plan_button.clicked.connect(self.apply_intent_plan)
         intent_row.addWidget(self.intent_edit, 1)
@@ -120,8 +123,8 @@ class ExplorePanelMixin:
         factors_layout.addWidget(self.explore_factor_search)
 
         self.explore_factors_list = CheckableFactorList()
-        self.explore_factors_list.setMinimumHeight(112)
-        self.explore_factors_list.setMaximumHeight(240)
+        self.explore_factors_list.setMinimumHeight(136)
+        self.explore_factors_list.setMaximumHeight(260)
         self.explore_factors_list.itemSelectionChanged.connect(self._on_explore_vars_changed)
         self.explore_factor_search.textChanged.connect(self.explore_factors_list.apply_filter)
         factors_layout.addWidget(self.explore_factors_list)
@@ -134,8 +137,17 @@ class ExplorePanelMixin:
         self.explore_group_combo.currentIndexChanged.connect(self._on_explore_vars_changed)
         var_form.addRow("分组 / 着色列（可选）", self.explore_group_combo)
 
+        self.spec_toggle_btn = QPushButton("规格限与子组（可选）")
+        self.spec_toggle_btn.setObjectName("sectionToggleBtn")
+        self.spec_toggle_btn.setCheckable(True)
+        self.spec_toggle_btn.setChecked(False)
+        self.spec_toggle_btn.setIcon(vector_icon("chevron_right", "#64748b", active_color="#4338ca", size=13))
+        self.spec_toggle_btn.setIconSize(QSize(13, 13))
+        self.spec_toggle_btn.setToolTip("展开或收起 LSL / USL / 目标值与子组大小（做过程能力或控制图时填写）")
+        self.spec_toggle_btn.toggled.connect(self.set_spec_expanded)
+
         spec_grid = QGridLayout()
-        spec_grid.setContentsMargins(0, 0, 0, 0)
+        spec_grid.setContentsMargins(0, 4, 0, 0)
         spec_grid.setHorizontalSpacing(8)
         spec_grid.setVerticalSpacing(6)
         self.spec_lsl = QLineEdit()
@@ -147,54 +159,136 @@ class ExplorePanelMixin:
         self.spec_subgroup = QLineEdit()
         self.spec_subgroup.setPlaceholderText("子组大小（默认1）")
         for field in (self.spec_lsl, self.spec_usl, self.spec_target, self.spec_subgroup):
-            field.setMinimumHeight(32)
+            field.setMinimumHeight(30)
             field.setMinimumWidth(60)
             field.textChanged.connect(self._on_spec_text_changed)
         spec_grid.addWidget(self.spec_lsl, 0, 0)
         spec_grid.addWidget(self.spec_usl, 0, 1)
         spec_grid.addWidget(self.spec_target, 1, 0)
         spec_grid.addWidget(self.spec_subgroup, 1, 1)
-        spec_wrap = QWidget()
-        spec_wrap.setLayout(spec_grid)
-        var_form.addRow("规格限与子组（可选）", spec_wrap)
+        self.spec_wrap = QWidget()
+        self.spec_wrap.setLayout(spec_grid)
+        self.spec_wrap.setVisible(False)
+        spec_section = QWidget()
+        spec_section_layout = QVBoxLayout(spec_section)
+        spec_section_layout.setContentsMargins(0, 2, 0, 0)
+        spec_section_layout.setSpacing(4)
+        spec_section_layout.addWidget(self.spec_toggle_btn)
+        spec_section_layout.addWidget(self.spec_wrap)
+        var_form.addRow(spec_section)
         explore_layout.addLayout(var_form)
 
         self.plan_reason_label = QLabel("导入数据后，勾选变量或输入意图，系统将自动推荐分析方法与可选图表。")
-        self.plan_reason_label.setObjectName("stepStatus")
+        self.plan_reason_label.setObjectName("planReasonBox")
         self.plan_reason_label.setWordWrap(True)
         explore_layout.addWidget(self.plan_reason_label)
 
-        lbl_a = QLabel("推荐统计分析（自由勾选，一次连跑）")
+        ana_head = QHBoxLayout()
+        ana_head.setContentsMargins(0, 2, 0, 0)
+        ana_head.setSpacing(5)
+        lbl_a = QLabel("推荐统计分析")
         lbl_a.setObjectName("sectionSubTitle")
-        explore_layout.addWidget(lbl_a)
+        ana_head.addWidget(lbl_a, 1)
+        self.reset_analyses_btn = QPushButton("推荐")
+        self.reset_analyses_btn.setObjectName("miniButton")
+        self.reset_analyses_btn.setToolTip("恢复系统推荐的分析项")
+        self.reset_analyses_btn.clicked.connect(lambda: self._batch_toggle_plan("analyses", "recommended"))
+        self.all_analyses_btn = QPushButton("全选")
+        self.all_analyses_btn.setObjectName("miniButton")
+        self.all_analyses_btn.clicked.connect(lambda: self._batch_toggle_plan("analyses", "all"))
+        self.clear_analyses_btn = QPushButton("清空")
+        self.clear_analyses_btn.setObjectName("miniButton")
+        self.clear_analyses_btn.clicked.connect(lambda: self._batch_toggle_plan("analyses", "none"))
+        for b in (self.reset_analyses_btn, self.all_analyses_btn, self.clear_analyses_btn):
+            ana_head.addWidget(b, 0)
+        explore_layout.addLayout(ana_head)
         self.plan_analyses_layout = QVBoxLayout()
-        self.plan_analyses_layout.setSpacing(6)
+        self.plan_analyses_layout.setSpacing(5)
         explore_layout.addLayout(self.plan_analyses_layout)
 
-        lbl_c = QLabel("自由探索图表（一图一文件，按需勾选）")
+        chart_head = QHBoxLayout()
+        chart_head.setContentsMargins(0, 2, 0, 0)
+        chart_head.setSpacing(5)
+        lbl_c = QLabel("自由探索图表")
         lbl_c.setObjectName("sectionSubTitle")
-        explore_layout.addWidget(lbl_c)
+        chart_head.addWidget(lbl_c, 1)
+        self.reset_charts_btn = QPushButton("推荐")
+        self.reset_charts_btn.setObjectName("miniButton")
+        self.reset_charts_btn.setToolTip("恢复系统推荐的图表项")
+        self.reset_charts_btn.clicked.connect(lambda: self._batch_toggle_plan("charts", "recommended"))
+        self.all_charts_btn = QPushButton("全选")
+        self.all_charts_btn.setObjectName("miniButton")
+        self.all_charts_btn.clicked.connect(lambda: self._batch_toggle_plan("charts", "all"))
+        self.clear_charts_btn = QPushButton("清空")
+        self.clear_charts_btn.setObjectName("miniButton")
+        self.clear_charts_btn.clicked.connect(lambda: self._batch_toggle_plan("charts", "none"))
+        for b in (self.reset_charts_btn, self.all_charts_btn, self.clear_charts_btn):
+            chart_head.addWidget(b, 0)
+        explore_layout.addLayout(chart_head)
         self.plan_charts_layout = QVBoxLayout()
-        self.plan_charts_layout.setSpacing(6)
+        self.plan_charts_layout.setSpacing(5)
         explore_layout.addLayout(self.plan_charts_layout)
         explore_layout.addStretch(1)
 
         explore_scroll.setWidget(explore_inner)
         explore_outer.addWidget(explore_scroll, 1)
 
-        self.run_plan_button = QPushButton("执行所选方案")
-        self.run_plan_button.setObjectName("primaryButton")
+        self.run_plan_button = SoftPrimaryButton("执行所选方案", icon_name="play")
         self.run_plan_button.setMinimumHeight(40)
+        self.run_plan_button.setToolTip("运行勾选的统计分析与探索图表 (Ctrl+Enter)")
         self.run_plan_button.setEnabled(False)
         self.run_plan_button.clicked.connect(self.start_smart_plan)
-        explore_outer.addWidget(self.run_plan_button)
+        btn_wrap = QHBoxLayout()
+        btn_wrap.setContentsMargins(2, 2, 2, 4)
+        btn_wrap.addWidget(self.run_plan_button)
+        explore_outer.addLayout(btn_wrap)
         return explore_tab
+
+    def set_spec_expanded(self, expanded: bool) -> None:
+        """展开或收起「规格限与子组」高级区，并在紧凑窗口释放候选因子浏览空间。"""
+        state = bool(expanded)
+        self.spec_wrap.setVisible(state)
+        self.spec_toggle_btn.blockSignals(True)
+        self.spec_toggle_btn.setChecked(state)
+        self.spec_toggle_btn.blockSignals(False)
+        from .theme import is_dark_theme
+
+        muted = "#94a3b8" if is_dark_theme() else "#64748b"
+        act = "#a5b4fc" if is_dark_theme() else "#4338ca"
+        self.spec_toggle_btn.setIcon(
+            vector_icon("chevron_down" if state else "chevron_right", muted, active_color=act, size=13)
+        )
+        filled = sum(
+            1
+            for f in (self.spec_lsl, self.spec_usl, self.spec_target, self.spec_subgroup)
+            if f.text().strip()
+        )
+        suffix = f"（已填 {filled} 项）" if filled else "（可选）"
+        self.spec_toggle_btn.setText(f"规格限与子组{suffix}")
+
+    def _batch_toggle_plan(self, kind: str, mode: str) -> None:
+        if self._spec_debounce_timer.isActive():
+            self._spec_debounce_timer.stop()
+            self.refresh_smart_plan()
+        items = self.plan_analysis_checks if kind == "analyses" else self.plan_chart_checks
+        for box, spec in items:
+            box.blockSignals(True)
+            if mode == "all":
+                box.setChecked(True)
+            elif mode == "none":
+                box.setChecked(False)
+            else:
+                box.setChecked(bool(spec.get("recommended")))
+            box.blockSignals(False)
+        self._update_plan_run_state()
 
     def _clear_layout_widgets(self, layout: QVBoxLayout) -> None:
         while layout.count():
             child = layout.takeAt(0)
             widget = child.widget()
             if widget is not None:
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
 
     def _current_alpha(self) -> float:
@@ -244,6 +338,18 @@ class ExplorePanelMixin:
         self.select_all_factors_btn.setEnabled(True)
         self.clear_factors_btn.setEnabled(True)
         self.explore_factor_search.setEnabled(True)
+        for btn_name in (
+            "spec_toggle_btn",
+            "reset_analyses_btn",
+            "all_analyses_btn",
+            "clear_analyses_btn",
+            "reset_charts_btn",
+            "all_charts_btn",
+            "clear_charts_btn",
+        ):
+            btn = getattr(self, btn_name, None)
+            if btn is not None:
+                btn.setEnabled(True)
 
         self._updating_explore = True
         try:
@@ -369,6 +475,21 @@ class ExplorePanelMixin:
         return specs
 
     def _on_spec_text_changed(self, *_args):
+        if hasattr(self, "spec_toggle_btn"):
+            has_any = any(
+                f.text().strip()
+                for f in (self.spec_lsl, self.spec_usl, self.spec_target, self.spec_subgroup)
+            )
+            if has_any and not self.spec_wrap.isVisible():
+                self.set_spec_expanded(True)
+            else:
+                filled = sum(
+                    1
+                    for f in (self.spec_lsl, self.spec_usl, self.spec_target, self.spec_subgroup)
+                    if f.text().strip()
+                )
+                suffix = f"（已填 {filled} 项）" if filled else "（可选）"
+                self.spec_toggle_btn.setText(f"规格限与子组{suffix}")
         if self._updating_explore:
             return
         if self.last_result_kind == "analysis":
@@ -411,6 +532,7 @@ class ExplorePanelMixin:
                 item.setSelected(item.data(Qt.ItemDataRole.UserRole) in selected_factors)
             pos_g = self.explore_group_combo.findData(plan["group_col"])
             self.explore_group_combo.setCurrentIndex(pos_g if pos_g >= 0 else 0)
+            any_spec = False
             for key, field in (
                 ("lsl", self.spec_lsl),
                 ("usl", self.spec_usl),
@@ -420,6 +542,9 @@ class ExplorePanelMixin:
                 val = plan["specs"].get(key)
                 if val is not None:
                     field.setText(f"{val:g}")
+                    any_spec = True
+            if any_spec and hasattr(self, "set_spec_expanded"):
+                self.set_spec_expanded(True)
         finally:
             self._updating_explore = False
 

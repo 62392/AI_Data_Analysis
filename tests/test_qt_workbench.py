@@ -937,6 +937,326 @@ class TestQtWorkbench(unittest.TestCase):
             self.assertEqual(hdlg.list_widget.count(), 1)
             hdlg.close()
 
+    def test_soft_ui_animations_and_reduced_motion_mode(self):
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QFocusEvent
+        from src.ui import (
+            SettingsDialog,
+            SmoothProgressBar,
+            SoftIconChip,
+            SoftInputFocusAnimator,
+            SoftPrimaryButton,
+            animate_banner_visible,
+            effective_duration,
+            fade_in_widget,
+            is_reduced_motion,
+            pulse_status_pill,
+        )
+
+        orig_rm = os.environ.get("WORKBENCH_REDUCED_MOTION")
+        try:
+            os.environ["WORKBENCH_REDUCED_MOTION"] = "0"
+            self.assertFalse(is_reduced_motion())
+            self.assertEqual(effective_duration(300), 300)
+
+            # SmoothProgressBar 逻辑值即时更新，支持视觉平滑插值
+            bar = SmoothProgressBar(fill_color="#6366f1")
+            bar.setRange(0, 100)
+            bar.setValue(65)
+            self.assertEqual(bar.value(), 65)
+
+            # SoftPrimaryButton 悬停上浮与按压缩放状态可驱动且正常绘制
+            btn = SoftPrimaryButton("执行")
+            btn.resize(180, 44)
+            btn._on_hover_changed(1.0)
+            btn._on_press_changed(1.0)
+            self.assertFalse(btn.grab().isNull())
+
+            # SoftIconChip 悬停色平滑插值
+            chip = SoftIconChip("✦", variant="indigo", size=36)
+            chip._on_hover_t(1.0)
+            self.assertIn("#e0e7ff", chip.styleSheet().lower())
+
+            # SoftInputFocusAnimator 聚焦切换为云白底 + 靛蓝柔光外环
+            window = QtWorkbench()
+            window.show()
+            self.app.processEvents()
+            anim = SoftInputFocusAnimator(window.intent_edit)
+            anim._apply(1.0)
+            self.assertIn("rgba(99, 102, 241", window.intent_edit.styleSheet())
+            anim._apply(0.0)
+            self.assertEqual(window.intent_edit.styleSheet(), "")
+
+            # 横幅展开/收起、结果淡入、状态胶囊脉冲均正常运行
+            b_anim = animate_banner_visible(window.result_stale_banner, True, duration=20)
+            self.assertFalse(window.result_stale_banner.isHidden())
+            self.assertIsNotNone(b_anim)
+            f_anim = fade_in_widget(window.result_view, duration=20)
+            self.assertIsNotNone(f_anim)
+            p_anim = pulse_status_pill(window.status_label, duration=20)
+            self.assertIsNotNone(p_anim)
+
+            # 减弱动效开关生效并同步到 SettingsDialog
+            sd = SettingsDialog(window)
+            sd.reduced_motion.setChecked(True)
+            cfg = sd.apply_to_env()
+            self.assertTrue(cfg["reduced_motion"])
+            self.assertTrue(is_reduced_motion())
+            self.assertEqual(effective_duration(300), 0)
+            self.assertIsNone(fade_in_widget(window.result_view, duration=300))
+            self.assertIsNone(pulse_status_pill(window.status_label, duration=300))
+            sd.close()
+            window.close()
+        finally:
+            if orig_rm is None:
+                os.environ.pop("WORKBENCH_REDUCED_MOTION", None)
+            else:
+                os.environ["WORKBENCH_REDUCED_MOTION"] = orig_rm
+
+    def test_vector_icons_step_buttons_status_pill_and_empty_states(self):
+        from src.ui import (
+            EmptyStateCard,
+            SoftStepButton,
+            SoftUIStyle,
+            StatusPillLabel,
+            resolve_icon_name,
+            vector_icon,
+            vector_pixmap,
+        )
+
+        # 矢量图标引擎覆盖旧 Unicode 映射与直接名称，输出非空 HiDPI 位图
+        self.assertEqual(resolve_icon_name("⚙"), "settings")
+        self.assertEqual(resolve_icon_name("✦"), "sparkles")
+        self.assertEqual(resolve_icon_name("table"), "table")
+        for name in ("sparkles", "workflow", "database", "sliders", "table", "settings", "expand", "maximize", "upload"):
+            pm = vector_pixmap(name, "#6366f1", 16)
+            self.assertFalse(pm.isNull())
+            self.assertFalse(vector_icon(name, "#475569", size=14).isNull())
+
+        window = QtWorkbench()
+        window.resize(1360, 820)
+        window.show()
+        self.app.processEvents()
+        self.assertIsInstance(QApplication.instance().style(), SoftUIStyle)
+        self.assertIsInstance(window.status_label, StatusPillLabel)
+        self.assertIsInstance(window._step_buttons[0], SoftStepButton)
+        self.assertIsInstance(window.preview_empty_card, EmptyStateCard)
+        self.assertIsInstance(window.result_empty_card, EmptyStateCard)
+
+        # 未加载数据与未生成结果时展示空状态页
+        self.assertEqual(window.preview_stack.currentIndex(), 0)
+        self.assertEqual(window.result_stack.currentIndex(), 0)
+
+        # 加载数据后自动切换到数据预览表格；展示结果后自动切换到结果浏览器
+        df = pd.DataFrame({"机台": ["M1", "M2"], "温度": [175.0, 180.0], "厚度": [10.1, 10.6]})
+        window.df = df
+        window.scope_df = df.copy()
+        window.update_scope_view()
+        self.assertEqual(window.preview_stack.currentIndex(), 1)
+
+        window.analysis_finished(
+            {
+                "method": "描述性统计",
+                "engine": "Python",
+                "input": {"n": 2, "row_filters": []},
+                "duration_sec": 0.01,
+                "metrics": {"均值": 10.35, "标准差": 0.35},
+                "tables": [],
+                "conclusion": "测试结论",
+                "interpretation": {"provider": "rules", "summary": "摘要", "highlights": [], "advice": []},
+                "charts": [],
+                "run_dir": str(Path.cwd()),
+            }
+        )
+        self.assertEqual(window.result_stack.currentIndex(), 1)
+        window._clear_current_result()
+        self.assertEqual(window.result_stack.currentIndex(), 0)
+        window.close()
+
+    def test_p0_p1_kpi_filtering_multi_chart_gallery_copy_summary_and_collapsible_spec(self):
+        from PySide6.QtGui import QImage
+        from src.ui import ChartViewerDialog, DropOverlay, ScopeDialog, render_analysis_html
+
+        # 1. KPI 卡片自动跳过回归方程等长表达式，并在窄视口按 2 列折行
+        long_res = {
+            "method": "回归分析",
+            "engine": "Python",
+            "input": {"n": 25, "row_filters": []},
+            "duration_sec": 0.12,
+            "metrics": {
+                "样本量": 25,
+                "回归方程": "厚度 = -14.75923077 + 0.1456789 * 温度",
+                "R²": 0.969357,
+                "调整 R²": 0.968024,
+                "模型 P 值": 6.537e-19,
+            },
+            "tables": [],
+            "conclusion": "温度与厚度呈极显著正相关。",
+            "interpretation": {"provider": "rules", "summary": "线性拟合优度极高", "highlights": [], "advice": []},
+            "charts": [],
+        }
+        narrow_html = render_analysis_html(long_res, viewport_width=460)
+        self.assertIn('width="50%"', narrow_html)
+        self.assertIn("&lt;0.001", narrow_html)
+        # 回归方程仍完整保留在下方明细表中，不会出现在 KPI 卡 50% 格内
+        kpi_part, _sep, table_part = narrow_html.partition('<table class="data"')
+        self.assertNotIn("回归方程", kpi_part)
+        self.assertIn("回归方程", table_part)
+
+        # 2. ChartViewerDialog 多图画廊翻页
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "fit.png"
+            p2 = Path(tmp) / "residual.png"
+            for p, col in ((p1, 0xFF6366F1), (p2, 0xFF10B981)):
+                img = QImage(200, 120, QImage.Format.Format_ARGB32)
+                img.fill(col)
+                self.assertTrue(img.save(str(p)))
+            viewer = ChartViewerDialog(p1, chart_paths=[p1, p2], current_index=0)
+            self.assertEqual(viewer.page_label.text(), "1 / 2")
+            self.assertFalse(viewer.prev_btn.isEnabled())
+            self.assertTrue(viewer.next_btn.isEnabled())
+            self.assertTrue(viewer.show_next_chart())
+            self.assertEqual(viewer.page_label.text(), "2 / 2")
+            self.assertEqual(viewer.chart_path, p2)
+            self.assertTrue(viewer.show_prev_chart())
+            self.assertEqual(viewer.chart_path, p1)
+            viewer.close()
+
+        # 3. ScopeDialog 0 条件空态与新增/清除切换
+        df = pd.DataFrame({"机台": ["M1", "M2", "M1"], "温度": [170.0, 180.0, 175.0], "厚度": [10.0, 11.2, 10.5]})
+        sd = ScopeDialog(df, [])
+        self.assertFalse(sd.empty_rules_card.isHidden())
+        sd.add_row()
+        self.assertTrue(sd.empty_rules_card.isHidden())
+        sd.clear_rows()
+        self.assertFalse(sd.empty_rules_card.isHidden())
+        sd.close()
+
+        # 4. 可折叠规格区、一键批量勾选、复制结论与拖放蒙层
+        window = QtWorkbench()
+        window.resize(1060, 660)
+        window.show()
+        self.app.processEvents()
+        self.assertIsInstance(window.drop_overlay, DropOverlay)
+        window.drop_overlay.show_for_file("demo.xlsx")
+        self.assertTrue(window.drop_overlay.isVisible())
+        window.drop_overlay.hide()
+
+        self.assertFalse(window.spec_wrap.isVisible())
+        window.df = df
+        window.scope_df = df.copy()
+        window.update_scope_view()
+        window.spec_lsl.setText("9.5")
+        self.assertTrue(window.spec_wrap.isVisible())
+
+        window._batch_toggle_plan("charts", "none")
+        _, charts_none = window._selected_plan_items()
+        self.assertEqual(len(charts_none), 0)
+        window._batch_toggle_plan("charts", "all")
+        _, charts_all = window._selected_plan_items()
+        self.assertEqual(len(charts_all), len(window.plan_chart_checks))
+        window._batch_toggle_plan("charts", "recommended")
+
+        window.analysis_finished(long_res)
+        self.assertTrue(window.copy_summary_btn.isEnabled())
+        self.assertTrue(window.copy_result_summary())
+        clip_text = QApplication.clipboard().text()
+        self.assertIn("回归分析", clip_text)
+        self.assertIn("极显著正相关", clip_text)
+        window.close()
+
+    def test_p2_table_tsv_copy_column_profile_dialog_and_dark_mode_persistence(self):
+        from PySide6.QtCore import QItemSelection, QItemSelectionModel, QSettings
+        from src.ui import (
+            ColumnProfileDialog,
+            CopyableTableView,
+            get_theme_mode,
+            is_dark_theme,
+            render_analysis_html,
+            set_theme_mode,
+        )
+
+        orig_theme = get_theme_mode()
+        try:
+            set_theme_mode("light")
+            with tempfile.TemporaryDirectory() as tmp:
+                ini_path = Path(tmp) / "theme_prefs.ini"
+                s1 = QSettings(str(ini_path), QSettings.Format.IniFormat)
+                w1 = QtWorkbench(settings=s1)
+                df = pd.DataFrame(
+                    {
+                        "机台": ["M1", "M1", "M2", "M2", "M3", "M3"],
+                        "温度": [170.0, 172.5, 175.0, 178.0, 181.5, 185.0],
+                        "厚度": [10.1, 10.3, 10.6, 10.9, 11.2, 11.5],
+                    }
+                )
+                w1.df = df
+                w1.scope_df = df.copy()
+                w1.update_scope_view()
+
+                # 1. CopyableTableView 选区 TSV 复制（支持不含表头 & 含表头）
+                self.assertIsInstance(w1.table, CopyableTableView)
+                sel = QItemSelection(w1.table_model.index(0, 0), w1.table_model.index(1, 2))
+                w1.table.selectionModel().select(sel, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+                self.assertTrue(w1.table.copy_selection_to_clipboard(include_headers=False))
+                tsv_body = QApplication.clipboard().text()
+                self.assertEqual(tsv_body.splitlines()[0], "M1\t170\t10.1")
+                self.assertIn("已复制 2 行 × 3 列", w1.status_label.text())
+
+                self.assertTrue(w1.table.copy_selection_to_clipboard(include_headers=True))
+                tsv_with_hdr = QApplication.clipboard().text().splitlines()
+                self.assertEqual(tsv_with_hdr[0], "机台\t温度\t厚度")
+                self.assertEqual(tsv_with_hdr[2], "M1\t172.5\t10.3")
+
+                # 2. 双击列头单列体检卡片（数值列 + 分类列 + 快捷指定角色 + 摘要复制）
+                num_dlg = w1.open_column_profile(2, exec_dialog=False)
+                self.assertIsInstance(num_dlg, ColumnProfileDialog)
+                self.assertFalse(num_dlg.grab().isNull())
+                self.assertTrue(num_dlg.copy_summary())
+                self.assertIn("厚度", QApplication.clipboard().text())
+                num_dlg._assign("target")
+                self.assertEqual(w1.explore_target_combo.currentData(), 2)
+                num_dlg.close()
+
+                cat_dlg = w1.open_column_profile(0, exec_dialog=False)
+                self.assertIsInstance(cat_dlg, ColumnProfileDialog)
+                self.assertFalse(cat_dlg.grab().isNull())
+                cat_dlg._assign("group")
+                self.assertEqual(w1.explore_group_combo.currentData(), 0)
+                cat_dlg.close()
+
+                # 3. 深色模式实时切换、HTML 深色适配与 QSettings 持久化
+                self.assertFalse(is_dark_theme())
+                self.assertEqual(w1.toggle_theme(), "dark")
+                self.assertTrue(is_dark_theme())
+                self.assertIn("#0f172a", w1.styleSheet().lower())
+
+                dark_html = render_analysis_html(
+                    {
+                        "method": "正态性检验",
+                        "engine": "Python",
+                        "input": {"n": 6, "row_filters": []},
+                        "duration_sec": 0.02,
+                        "metrics": {"均值": 10.77, "标准差": 0.54},
+                        "tables": [],
+                        "conclusion": "数据近似正态",
+                        "interpretation": {"provider": "rules", "summary": "分布平稳", "highlights": [], "advice": []},
+                        "charts": [],
+                    }
+                )
+                self.assertIn("#1e293b", dark_html.lower())
+                w1.close()
+
+                # 恢复浅色后再从持久化 QSettings 构造新窗口，应自动恢复为深色主题
+                set_theme_mode("light")
+                s2 = QSettings(str(ini_path), QSettings.Format.IniFormat)
+                w2 = QtWorkbench(settings=s2)
+                self.assertEqual(get_theme_mode(), "dark")
+                self.assertTrue(is_dark_theme())
+                w2.close()
+        finally:
+            set_theme_mode(orig_theme)
+
 
 if __name__ == "__main__":
     unittest.main()

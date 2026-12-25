@@ -1,10 +1,26 @@
 # -*- coding: utf-8 -*-
-"""桌面工作台 UI 子包（主题、基础控件、弹窗、子面板与结果渲染器）。"""
+"""桌面工作台 UI 子包（浅/深双主题、矢量图标与原生绘制风格、动效引擎、基础控件、弹窗、子面板与结果渲染器）。"""
 from __future__ import annotations
 
+from .animations import (
+    DURATION_FAST,
+    DURATION_SLOW,
+    DURATION_SMOOTH,
+    DURATION_STANDARD,
+    SmoothProgressBar,
+    SoftDialogEntrance,
+    SoftInputFocusAnimator,
+    animate_banner_visible,
+    blend_color,
+    effective_duration,
+    fade_in_widget,
+    is_reduced_motion,
+    pulse_status_pill,
+)
 from .classic_panel import ClassicPanelMixin
 from .dialogs import (
     ChartViewerDialog,
+    ColumnProfileDialog,
     DesignDialog,
     ExportDialog,
     HistoryDialog,
@@ -13,9 +29,19 @@ from .dialogs import (
     open_local_path,
 )
 from .explore_panel import ExplorePanelMixin
+from .icons import SoftUIStyle, draw_vector_icon, resolve_icon_name, vector_icon, vector_pixmap
 from .result_html import render_analysis_html, render_doe_html
 from .result_panel import ResultPanelMixin
-from .theme import STYLE
+from .theme import (
+    DARK_UI_TOKENS,
+    SOFT_UI_TOKENS,
+    STYLE,
+    build_stylesheet,
+    get_theme_mode,
+    is_dark_theme,
+    set_theme_mode,
+    theme_tokens,
+)
 from .widgets import (
     AnalysisSignals,
     AnalysisWorker,
@@ -23,11 +49,24 @@ from .widgets import (
     CancellableWorker,
     CheckableFactorList,
     CheckableItemDelegate,
+    CopyableTableView,
     DataFramePreviewModel,
     DesignWorker,
+    DropOverlay,
     ElidedLabel,
+    EmptyStateCard,
+    HistoryItemDelegate,
     NoWheelComboBox,
     NoWheelSpinBox,
+    SoftCard,
+    SoftCardShell,
+    SoftIconChip,
+    SoftPrimaryButton,
+    SoftStepButton,
+    StatusPillLabel,
+    apply_soft_shadow,
+    build_card_header,
+    wrap_soft_card,
 )
 
 __all__ = [
@@ -39,20 +78,59 @@ __all__ = [
     "CheckableFactorList",
     "CheckableItemDelegate",
     "ClassicPanelMixin",
+    "ColumnProfileDialog",
+    "CopyableTableView",
+    "DARK_UI_TOKENS",
+    "DURATION_FAST",
+    "DURATION_SLOW",
+    "DURATION_SMOOTH",
+    "DURATION_STANDARD",
     "DataFramePreviewModel",
     "DesignDialog",
     "DesignWorker",
+    "DropOverlay",
     "ElidedLabel",
+    "EmptyStateCard",
     "ExplorePanelMixin",
     "ExportDialog",
     "HistoryDialog",
+    "HistoryItemDelegate",
     "NoWheelComboBox",
     "NoWheelSpinBox",
     "ResultPanelMixin",
+    "SOFT_UI_TOKENS",
     "STYLE",
     "ScopeDialog",
     "SettingsDialog",
+    "SmoothProgressBar",
+    "SoftCard",
+    "SoftCardShell",
+    "SoftDialogEntrance",
+    "SoftIconChip",
+    "SoftInputFocusAnimator",
+    "SoftPrimaryButton",
+    "SoftStepButton",
+    "SoftUIStyle",
+    "StatusPillLabel",
+    "animate_banner_visible",
+    "apply_soft_shadow",
+    "blend_color",
+    "build_card_header",
+    "build_stylesheet",
+    "draw_vector_icon",
+    "effective_duration",
+    "fade_in_widget",
+    "get_theme_mode",
+    "is_dark_theme",
+    "is_reduced_motion",
     "open_local_path",
+    "pulse_status_pill",
     "render_analysis_html",
     "render_doe_html",
+    "resolve_icon_name",
+    "set_theme_mode",
+    "theme_tokens",
+    "vector_icon",
+    "vector_pixmap",
+    "wrap_soft_card",
 ]

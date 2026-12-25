@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFormLayout,
     QFrame,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidgetItem,
@@ -23,7 +24,7 @@ from PySide6.QtWidgets import (
 from .. import analysis_core as core
 from .. import doe_analysis
 from ..common import clean_label
-from .widgets import AnalysisWorker, CheckableFactorList, NoWheelComboBox
+from .widgets import AnalysisWorker, CheckableFactorList, NoWheelComboBox, SoftPrimaryButton
 
 
 class ClassicPanelMixin:
@@ -71,12 +72,15 @@ class ClassicPanelMixin:
         classic_scroll.setWidget(classic_inner)
         classic_outer.addWidget(classic_scroll, 1)
 
-        self.run_button = QPushButton("运行分析")
-        self.run_button.setObjectName("primaryButton")
+        self.run_button = SoftPrimaryButton("运行分析", icon_name="play")
         self.run_button.setMinimumHeight(40)
+        self.run_button.setToolTip("运行当前经典单方法统计分析 (Ctrl+Enter)")
         self.run_button.setEnabled(False)
         self.run_button.clicked.connect(self.start_analysis)
-        classic_outer.addWidget(self.run_button)
+        btn_wrap = QHBoxLayout()
+        btn_wrap.setContentsMargins(2, 2, 2, 4)
+        btn_wrap.addWidget(self.run_button)
+        classic_outer.addLayout(btn_wrap)
         self.validation_label = QLabel("请先导入数据文件，再配置分析方案。")
         self.validation_label.setObjectName("validationHint")
         self.validation_label.setWordWrap(True)

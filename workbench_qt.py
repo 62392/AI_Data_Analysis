@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 import pandas as pd
-from PySide6.QtCore import QRect, QSettings, QThreadPool, QTimer, Qt
+from PySide6.QtCore import QEasingCurve, QRect, QSettings, QSize, QThreadPool, QTimer, Qt, QVariantAnimation
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QTabWidget,
     QVBoxLayout,
@@ -44,6 +45,7 @@ from src import analysis_core as core  # noqa: E402
 from src import planner  # noqa: E402
 from src.common import clean_label, log_progress, setup_logging  # noqa: E402
 from src.ui import (  # noqa: E402
+    DURATION_SMOOTH,
     STYLE,
     AnalysisSignals,
     AnalysisWorker,
@@ -51,9 +53,11 @@ from src.ui import (  # noqa: E402
     CancellableWorker,
     ChartViewerDialog,
     ClassicPanelMixin,
+    ColumnProfileDialog,
     DataFramePreviewModel,
     DesignDialog,
     DesignWorker,
+    DropOverlay,
     ElidedLabel,
     ExplorePanelMixin,
     ExportDialog,
@@ -63,6 +67,25 @@ from src.ui import (  # noqa: E402
     ResultPanelMixin,
     ScopeDialog,
     SettingsDialog,
+    SmoothProgressBar,
+    SoftCard,
+    SoftIconChip,
+    SoftInputFocusAnimator,
+    SoftStepButton,
+    SoftUIStyle,
+    StatusPillLabel,
+    animate_banner_visible,
+    build_card_header,
+    build_stylesheet,
+    effective_duration,
+    fade_in_widget,
+    get_theme_mode,
+    is_dark_theme,
+    pulse_status_pill,
+    set_theme_mode,
+    theme_tokens,
+    vector_icon,
+    wrap_soft_card,
 )
 
 log = logging.getLogger("workbench.ui")
@@ -82,6 +105,9 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
 
     def __init__(self, *, settings: QSettings | None = None):
         super().__init__()
+        app = QApplication.instance()
+        if app is not None and not isinstance(app.style(), SoftUIStyle):
+            app.setStyle(SoftUIStyle("Fusion"))
         self.setWindowTitle("AI 数据分析工作台")
         self.setMinimumSize(self.MIN_WINDOW_WIDTH, self.MIN_WINDOW_HEIGHT)
         self.setAcceptDrops(True)
@@ -190,13 +216,14 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
 
     def _apply_responsive_splitter_sizes(self, width: int, height: int) -> None:
         if hasattr(self, "main_splitter"):
-            side_w = 54 if self.is_sidebar_collapsed else max(168, min(210, int(width * 0.15)))
-            plan_w = max(330, min(440, int(width * 0.31)))
-            right_w = max(360, width - side_w - plan_w - 40)
-            self.main_splitter.setSizes([side_w, plan_w, right_w])
+            side_w = 56 if self.is_sidebar_collapsed else 192
+            usable_w = max(680, width - side_w - 40)
+            plan_w = max(350, min(460, int(usable_w * 0.37)))
+            right_w = max(340, usable_w - plan_w)
+            self.main_splitter.setSizes([plan_w, right_w])
         if hasattr(self, "right_splitter"):
-            preview_h = max(190, int(height * 0.40))
-            result_h = max(240, int(height * 0.54))
+            preview_h = max(190, int(height * 0.36))
+            result_h = max(270, int(height * 0.60))
             self.right_splitter.setSizes([preview_h, result_h])
 
     # ------------------------------------------------------------------
@@ -210,6 +237,12 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         saved_engine = str(s.value("runtime/engine_mode", "") or "").strip().lower()
         if saved_engine in {"auto", "minitab", "python"}:
             os.environ["WORKBENCH_ENGINE_MODE"] = saved_engine
+        if s.contains("runtime/reduced_motion"):
+            rm = str(s.value("runtime/reduced_motion", "0")).strip().lower() in {"1", "true", "yes"}
+            os.environ["WORKBENCH_REDUCED_MOTION"] = "1" if rm else "0"
+        saved_theme = str(s.value("appearance/theme", "") or "").strip().lower()
+        if saved_theme in {"light", "dark"}:
+            self.apply_theme(saved_theme, persist=False)
         if s.contains("runtime/llm_enabled"):
             enabled = str(s.value("runtime/llm_enabled", "0")).strip().lower() in {"1", "true", "yes"}
             os.environ["WORKBENCH_LLM_ENABLED"] = "1" if enabled else "0"
@@ -277,6 +310,7 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         s.setValue("paths/recent_files", list(self._recent_files[: self.MAX_RECENT_FILES]))
         s.setValue("export/formats", list(self._preferred_export_formats))
         s.setValue("layout/sidebar_collapsed", self.is_sidebar_collapsed)
+        s.setValue("appearance/theme", get_theme_mode())
         if not self.is_result_fullscreen and not self.is_result_expanded:
             s.setValue("layout/geometry", self.saveGeometry())
             s.setValue("layout/main_splitter", [int(v) for v in self.main_splitter.sizes()])
@@ -288,6 +322,9 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
             return
         s = self._settings
         s.setValue("runtime/engine_mode", cfg["engine_mode"])
+        if cfg.get("theme") in {"light", "dark"}:
+            s.setValue("appearance/theme", cfg["theme"])
+        s.setValue("runtime/reduced_motion", "1" if cfg.get("reduced_motion") else "0")
         s.setValue("runtime/llm_enabled", "1" if cfg["llm_enabled"] else "0")
         s.setValue("runtime/llm_base_url", cfg["llm_base_url"])
         s.setValue("runtime/llm_model", cfg["llm_model"])
@@ -310,12 +347,23 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         return None
 
     def dragEnterEvent(self, event):  # noqa: N802
-        if self.active_worker is None and self._extract_droppable_file(event.mimeData()):
-            event.acceptProposedAction()
-            return
+        if self.active_worker is None:
+            path = self._extract_droppable_file(event.mimeData())
+            if path:
+                event.acceptProposedAction()
+                if hasattr(self, "drop_overlay"):
+                    self.drop_overlay.show_for_file(Path(path).name)
+                return
         event.ignore()
 
+    def dragLeaveEvent(self, event):  # noqa: N802
+        if hasattr(self, "drop_overlay"):
+            self.drop_overlay.hide()
+        super().dragLeaveEvent(event)
+
     def dropEvent(self, event):  # noqa: N802
+        if hasattr(self, "drop_overlay"):
+            self.drop_overlay.hide()
         if self.active_worker is not None:
             event.ignore()
             return
@@ -341,6 +389,10 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
 
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
+        if hasattr(self, "drop_overlay") and self.drop_overlay.isVisible() and self.centralWidget() is not None:
+            self.drop_overlay.setGeometry(self.centralWidget().rect())
+        if hasattr(self, "_schedule_preview_column_reflow"):
+            self._schedule_preview_column_reflow()
         if self.last_result is not None:
             self._resize_render_timer.start()
 
@@ -352,63 +404,94 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         header.setObjectName("header")
         self.header_frame = header
         hbox = QHBoxLayout(header)
-        hbox.setContentsMargins(18, 10, 18, 10)
-        hbox.setSpacing(10)
+        hbox.setContentsMargins(6, 4, 10, 6)
+        hbox.setSpacing(12)
+
+        brand_chip = SoftIconChip("sparkles", variant="indigo", size=38, font_pt=14)
+        hbox.addWidget(brand_chip, 0)
+
         title_block = QVBoxLayout()
-        title_block.setSpacing(2)
+        title_block.setSpacing(1)
         title = QLabel("AI 数据分析工作台")
         title.setObjectName("appTitle")
-        subtitle = QLabel("智能体检 · 变量规划 · 统计分析与可视化解读（支持拖入 Excel / CSV）")
+        subtitle = QLabel("智能体检 · 变量规划 · 统计分析与可视化解读（支持直接拖入 Excel / CSV）")
         subtitle.setObjectName("appSubtitle")
         title_block.addWidget(title)
         title_block.addWidget(subtitle)
         hbox.addLayout(title_block, 1)
-        self.status_label = ElidedLabel("选择或拖入数据文件开始", elide_mode=Qt.TextElideMode.ElideRight)
-        self.status_label.setObjectName("headerStatus")
-        self.status_label.setMinimumWidth(200)
-        self.status_label.setMaximumWidth(440)
-        self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        hbox.addWidget(self.status_label, 1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-        self.settings_button = QPushButton("⚙ 设置")
+        self.status_label = StatusPillLabel("选择或拖入数据文件开始", elide_mode=Qt.TextElideMode.ElideRight)
+        self.status_label.setObjectName("headerStatus")
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.status_label.setMinimumWidth(156)
+        self.status_label.setMaximumWidth(440)
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        hbox.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        self.theme_toggle_btn = QPushButton("")
+        self.theme_toggle_btn.setObjectName("themeToggleButton")
+        self.theme_toggle_btn.setFixedSize(32, 32)
+        self.theme_toggle_btn.clicked.connect(self.toggle_theme)
+        hbox.addWidget(self.theme_toggle_btn, 0)
+
+        self.settings_button = QPushButton("设置")
         self.settings_button.setObjectName("headerActionButton")
-        self.settings_button.setToolTip("配置统计引擎模式（Auto / Minitab / Python）与 LLM AI 深度解读")
+        self.settings_button.setIcon(vector_icon("settings", "#475569", active_color="#4f46e5", size=14))
+        self.settings_button.setIconSize(QSize(14, 14))
+        self.settings_button.setToolTip("配置统计引擎模式与 LLM AI 深度解读 (Ctrl+,)")
         self.settings_button.clicked.connect(self.open_settings_dialog)
         hbox.addWidget(self.settings_button, 0)
         return header
 
-    def _build_source_bar(self) -> QGroupBox:
-        source = QGroupBox("数据源与分析范围")
+    def _build_source_bar(self) -> QFrame:
+        source = QFrame()
+        source.setObjectName("sourceRibbon")
         self.source_box = source
         source_box = QVBoxLayout(source)
-        source_box.setContentsMargins(14, 14, 14, 10)
-        source_box.setSpacing(8)
+        source_box.setContentsMargins(16, 9, 16, 9)
+        source_box.setSpacing(7)
 
         row_file = QHBoxLayout()
-        row_file.setSpacing(8)
+        row_file.setSpacing(7)
+        file_chip = SoftIconChip("database", variant="indigo", size=26, font_pt=10)
+        row_file.addWidget(file_chip, 0)
+        lbl_file = QLabel("数据源")
+        lbl_file.setObjectName("fieldLabel")
         self.file_label = ElidedLabel("尚未选择数据文件（Excel / CSV，可直接拖入窗口）")
         self.file_label.setObjectName("muted")
-        self.file_label.setMinimumWidth(140)
+        self.file_label.setMinimumWidth(110)
         browse = QPushButton("浏览文件")
         self.browse_button = browse
         browse.setObjectName("secondaryButton")
+        browse.setIcon(vector_icon("folder", "#4338ca", size=13))
+        browse.setIconSize(QSize(13, 13))
+        browse.setToolTip("打开 Excel 或 CSV 数据文件 (Ctrl+O)")
         browse.clicked.connect(self.choose_file)
 
-        self.recent_files_button = QPushButton("最近 ▾")
-        self.recent_files_button.setObjectName("secondaryButton")
+        self.recent_files_button = QPushButton("最近  ")
+        self.recent_files_button.setIcon(vector_icon("clock", "#475569", size=13))
+        self.recent_files_button.setIconSize(QSize(13, 13))
         self.recent_files_button.setToolTip("快速重新打开最近使用过的 Excel / CSV 文件")
         self.recent_files_menu = QMenu(self)
         self.recent_files_button.setMenu(self.recent_files_menu)
         self.recent_files_button.setEnabled(False)
 
-        self.design_button = QPushButton("生成 DOE 设计")
+        self.design_button = QPushButton("DOE 设计")
+        self.design_button.setToolTip("生成全因子 / 部分因子 DOE 试验设计运行表")
+        self.design_button.setIcon(vector_icon("flask", "#475569", size=13))
+        self.design_button.setIconSize(QSize(13, 13))
         self.design_button.clicked.connect(self.open_design_dialog)
-        self.doe_analysis_button = QPushButton("DOE 数据分析")
+        self.doe_analysis_button = QPushButton("DOE 分析")
+        self.doe_analysis_button.setToolTip("对当前数据执行 DOE 试验效应分析")
+        self.doe_analysis_button.setIcon(vector_icon("chart", "#475569", size=13))
+        self.doe_analysis_button.setIconSize(QSize(13, 13))
         self.doe_analysis_button.setEnabled(False)
         self.doe_analysis_button.clicked.connect(self.select_doe_analysis)
         self.history_button = QPushButton("历史报告")
+        self.history_button.setIcon(vector_icon("clock", "#475569", size=13))
+        self.history_button.setIconSize(QSize(13, 13))
         self.history_button.clicked.connect(self.open_history_dialog)
-        row_file.addWidget(QLabel("文件"))
+        row_file.addWidget(lbl_file)
         row_file.addWidget(self.file_label, 1)
         row_file.addWidget(browse)
         row_file.addWidget(self.recent_files_button)
@@ -420,20 +503,22 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         row_scope = QHBoxLayout()
         row_scope.setSpacing(8)
         self.sheet_combo = NoWheelComboBox()
-        self.sheet_combo.setMinimumWidth(115)
-        self.sheet_combo.setMaximumWidth(180)
+        self.sheet_combo.setMinimumWidth(124)
+        self.sheet_combo.setMaximumWidth(196)
         self.sheet_combo.currentTextChanged.connect(self.load_sheet_async)
         self.header_row_spin = NoWheelSpinBox()
         self.header_row_spin.setRange(1, 50)
         self.header_row_spin.setValue(1)
         self.header_row_spin.setPrefix("第 ")
         self.header_row_spin.setSuffix(" 行")
-        self.header_row_spin.setMinimumHeight(30)
-        self.header_row_spin.setMinimumWidth(82)
+        self.header_row_spin.setMinimumHeight(32)
+        self.header_row_spin.setMinimumWidth(96)
         self.header_row_spin.setEnabled(False)
         self.header_row_spin.setToolTip("指定列名所在行号（Excel 带合并大标题行时可改为第 2 行或更高）")
         self.header_row_spin.valueChanged.connect(self._on_header_row_changed)
         self.scope_button = QPushButton("筛选范围")
+        self.scope_button.setIcon(vector_icon("filter", "#475569", size=13))
+        self.scope_button.setIconSize(QSize(13, 13))
         self.scope_button.setToolTip("按列条件筛选本次参与分析的数据行")
         self.scope_button.setEnabled(False)
         self.scope_button.clicked.connect(self.open_scope)
@@ -444,16 +529,26 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         self.output_dir_label.setToolTip(str(self.output_root))
         self.output_dir_label.setMinimumWidth(100)
         self.choose_output_button = QPushButton("输出目录")
+        self.choose_output_button.setIcon(vector_icon("folder", "#475569", size=13))
+        self.choose_output_button.setIconSize(QSize(13, 13))
         self.choose_output_button.setToolTip("选择分析报告与图表的保存根目录")
         self.choose_output_button.clicked.connect(self.choose_output_dir)
-        row_scope.addWidget(QLabel("工作表"))
+
+        lbl_sheet = QLabel("工作表")
+        lbl_sheet.setObjectName("fieldLabel")
+        lbl_header = QLabel("表头")
+        lbl_header.setObjectName("fieldLabel")
+        lbl_out = QLabel("输出")
+        lbl_out.setObjectName("fieldLabel")
+
+        row_scope.addWidget(lbl_sheet)
         row_scope.addWidget(self.sheet_combo)
-        row_scope.addWidget(QLabel("表头"))
+        row_scope.addWidget(lbl_header)
         row_scope.addWidget(self.header_row_spin)
         row_scope.addWidget(self.scope_button)
         row_scope.addWidget(self.scope_summary)
-        row_scope.addSpacing(8)
-        row_scope.addWidget(QLabel("输出"))
+        row_scope.addSpacing(10)
+        row_scope.addWidget(lbl_out)
         row_scope.addWidget(self.output_dir_label, 1)
         row_scope.addWidget(self.choose_output_button)
         source_box.addLayout(row_scope)
@@ -462,47 +557,52 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
     def _build_sidebar(self) -> QFrame:
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setMinimumWidth(168)
-        sidebar.setMaximumWidth(220)
         self.sidebar_frame = sidebar
+        sidebar.setFixedWidth(192)
         side_layout = QVBoxLayout(sidebar)
-        side_layout.setContentsMargins(10, 12, 10, 12)
-        side_layout.setSpacing(8)
+        side_layout.setContentsMargins(6, 12, 8, 12)
+        side_layout.setSpacing(10)
         self._side_layout = side_layout
 
         side_head = QHBoxLayout()
-        side_head.setContentsMargins(0, 0, 0, 0)
-        side_head.setSpacing(4)
+        side_head.setContentsMargins(4, 0, 2, 0)
+        side_head.setSpacing(7)
+        self._side_icon_chip = SoftIconChip("workflow", variant="mint", size=26, font_pt=10)
+        side_head.addWidget(self._side_icon_chip, 0)
         self.workflow_title = QLabel("工作流程")
         self.workflow_title.setObjectName("sideTitle")
         side_head.addWidget(self.workflow_title, 1)
-        self.sidebar_toggle_btn = QPushButton("◀")
+        self.sidebar_toggle_btn = QPushButton("")
         self.sidebar_toggle_btn.setObjectName("sidebarToggleBtn")
-        self.sidebar_toggle_btn.setFixedSize(26, 24)
-        self.sidebar_toggle_btn.setToolTip("收起/展开左侧工作流程栏，释放横向空间")
+        self.sidebar_toggle_btn.setIcon(vector_icon("chevron_left", "#64748b", active_color="#4f46e5", size=14))
+        self.sidebar_toggle_btn.setIconSize(QSize(14, 14))
+        self.sidebar_toggle_btn.setFixedSize(26, 26)
+        self.sidebar_toggle_btn.setToolTip("收起/展开左侧工作流程栏，释放横向空间 (Ctrl+B)")
         self.sidebar_toggle_btn.clicked.connect(lambda: self.toggle_sidebar())
         side_head.addWidget(self.sidebar_toggle_btn, 0)
         side_layout.addLayout(side_head)
 
         step_row = QHBoxLayout()
-        self.step_progress = QProgressBar()
+        step_row.setContentsMargins(2, 0, 0, 0)
+        step_row.setSpacing(8)
+        tok = theme_tokens()
+        self.step_progress = SmoothProgressBar(fill_color=tok["mint"], track_color=tok["side_progress_track"])
         self.step_progress.setOrientation(Qt.Orientation.Vertical)
         self.step_progress.setRange(0, 4)
         self.step_progress.setValue(0)
         self.step_progress.setTextVisible(False)
         self.step_progress.setInvertedAppearance(True)
-        self.step_progress.setFixedSize(10, 196)
+        self.step_progress.setFixedSize(6, 174)
         self.step_progress.setObjectName("sideProgress")
-        step_row.addWidget(self.step_progress, 0)
+        step_row.addWidget(self.step_progress, 0, Qt.AlignmentFlag.AlignVCenter)
         step_labels = QVBoxLayout()
-        step_labels.setSpacing(8)
+        step_labels.setSpacing(6)
         self._step_buttons = []
         callbacks = (self._focus_data, self.open_scope, self._focus_analysis, self._focus_results)
-        for index, ((text, _short, desc), callback) in enumerate(zip(self.STEP_ITEMS, callbacks), start=1):
-            button = QPushButton(text)
-            button.setObjectName("stepButton")
-            button.setCheckable(True)
-            button.setMinimumHeight(36)
+        for index, ((text, short, desc), callback) in enumerate(zip(self.STEP_ITEMS, callbacks), start=1):
+            label_only = text.split("  ", 1)[1] if "  " in text else text
+            button = SoftStepButton(short, label_only)
+            button.setMinimumHeight(38)
             button.setAccessibleName(text)
             button.setAccessibleDescription(desc)
             button.setToolTip(f"{text}\n{desc}")
@@ -516,14 +616,13 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         self.step_status_label.setWordWrap(True)
         self.step_status_label.setMinimumHeight(64)
         side_layout.addWidget(self.step_status_label)
-        side_layout.addSpacing(8)
         self.sidebar_note = QLabel("范围、变量与参数会随报告自动留痕，便于复现。")
         self.sidebar_note.setObjectName("muted")
         self.sidebar_note.setWordWrap(True)
         side_layout.addWidget(self.sidebar_note)
         side_layout.addStretch(1)
         self.side_scope_label = QLabel("尚未选择数据")
-        self.side_scope_label.setObjectName("sideInfo")
+        self.side_scope_label.setObjectName("sideRailInfo")
         self.side_scope_label.setWordWrap(True)
         side_layout.addWidget(self.side_scope_label)
         return sidebar
@@ -535,7 +634,14 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
             return self.is_sidebar_collapsed
         self.is_sidebar_collapsed = target
 
-        for widget in (self.workflow_title, self.step_progress, self.step_status_label, self.sidebar_note, self.side_scope_label):
+        for widget in (
+            self._side_icon_chip,
+            self.workflow_title,
+            self.step_progress,
+            self.step_status_label,
+            self.sidebar_note,
+            self.side_scope_label,
+        ):
             widget.setVisible(not target)
 
         for button, (full_text, short_text, _desc) in zip(self._step_buttons, self.STEP_ITEMS):
@@ -544,25 +650,37 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
             button.style().unpolish(button)
             button.style().polish(button)
 
+        muted = "#94a3b8" if is_dark_theme() else "#64748b"
+        act = "#a5b4fc" if is_dark_theme() else "#4f46e5"
         if target:
-            self.sidebar_frame.setMinimumWidth(52)
-            self.sidebar_frame.setMaximumWidth(56)
-            self._side_layout.setContentsMargins(6, 12, 6, 12)
-            self.sidebar_toggle_btn.setText("▶")
+            self._side_layout.setContentsMargins(4, 12, 6, 12)
+            self.sidebar_toggle_btn.setIcon(vector_icon("chevron_right", muted, active_color=act, size=14))
+            target_w = 56
         else:
-            self.sidebar_frame.setMinimumWidth(168)
-            self.sidebar_frame.setMaximumWidth(220)
-            self._side_layout.setContentsMargins(10, 12, 10, 12)
-            self.sidebar_toggle_btn.setText("◀")
+            self._side_layout.setContentsMargins(6, 12, 8, 12)
+            self.sidebar_toggle_btn.setIcon(vector_icon("chevron_left", muted, active_color=act, size=14))
+            target_w = 192
 
-        if hasattr(self, "main_splitter"):
-            sizes = list(self.main_splitter.sizes())
-            if len(sizes) == 3 and sum(sizes) > 0:
-                new_side = 54 if target else 188
-                delta = sizes[0] - new_side
-                sizes[0] = new_side
-                sizes[2] = max(320, sizes[2] + delta)
-                self.main_splitter.setSizes(sizes)
+        prev_anim = getattr(self, "_sidebar_anim", None)
+        if prev_anim is not None:
+            prev_anim.stop()
+        dur = effective_duration(DURATION_SMOOTH)
+        start_w = self.sidebar_frame.width() or (192 if target else 56)
+        if dur <= 0 or start_w == target_w or not self.isVisible():
+            self.sidebar_frame.setFixedWidth(target_w)
+            if hasattr(self, "_schedule_preview_column_reflow"):
+                self._schedule_preview_column_reflow()
+        else:
+            anim = QVariantAnimation(self)
+            anim.setDuration(dur)
+            anim.setStartValue(start_w)
+            anim.setEndValue(target_w)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.valueChanged.connect(lambda v: self.sidebar_frame.setFixedWidth(int(round(float(v)))))
+            if hasattr(self, "_schedule_preview_column_reflow"):
+                anim.finished.connect(self._schedule_preview_column_reflow)
+            self._sidebar_anim = anim
+            anim.start()
         return self.is_sidebar_collapsed
 
     def _build_shared_options_bar(self) -> QFrame:
@@ -570,14 +688,16 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         bar = QFrame()
         bar.setObjectName("sharedOptionsBar")
         row = QHBoxLayout(bar)
-        row.setContentsMargins(8, 5, 8, 5)
-        row.setSpacing(8)
+        row.setContentsMargins(8, 4, 8, 4)
+        row.setSpacing(6)
 
-        lbl_alpha = QLabel("显著性 α")
-        lbl_alpha.setObjectName("muted")
+        lbl_alpha = QLabel("α")
+        lbl_alpha.setObjectName("fieldLabel")
+        lbl_alpha.setToolTip("假设检验与置信区间的显著性水平 α（默认 0.05）")
         self.alpha_edit = QLineEdit("0.05")
+        self.alpha_edit.setObjectName("alphaInput")
         self.alpha_edit.setMinimumHeight(26)
-        self.alpha_edit.setFixedWidth(58)
+        self.alpha_edit.setFixedWidth(56)
         self.alpha_edit.setToolTip("假设检验与置信区间的显著性水平 α（智能探索与经典单方法共用）")
         self.alpha_edit.textChanged.connect(self._on_alpha_changed)
 
@@ -585,12 +705,13 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         self.show_minitab.setToolTip("执行 Minitab 方法时显示 Minitab 主窗口（便于调试）")
         self.show_minitab.toggled.connect(self._configuration_changed)
 
-        self.engine_badge = QLabel("引擎: 自动")
+        self.engine_badge = QLabel("自动 · 规则")
         self.engine_badge.setObjectName("engineBadge")
-        self.engine_badge.setToolTip("可在顶部「⚙ 设置」中切换引擎模式与 LLM 解读配置")
+        self.engine_badge.setToolTip("可在顶部「设置」中切换引擎模式与 LLM 解读配置")
 
         row.addWidget(lbl_alpha)
         row.addWidget(self.alpha_edit)
+        row.addSpacing(2)
         row.addWidget(self.show_minitab)
         row.addStretch(1)
         row.addWidget(self.engine_badge)
@@ -618,42 +739,136 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
             return
         cfg = dialog.apply_to_env()
         self._save_runtime_prefs(cfg)
+        if cfg.get("theme") in {"light", "dark"}:
+            self.apply_theme(cfg["theme"], persist=True)
         self._refresh_engine_badge()
         self.status_label.setText(f"设置已保存 · 引擎={cfg['engine_mode']}")
+        pulse_status_pill(self.status_label)
         log_progress(
             log,
             "设置",
-            f"已更新运行配置：引擎模式={cfg['engine_mode']}，LLM={'启用' if cfg['llm_enabled'] else '关闭'}",
+            f"已更新运行配置：引擎模式={cfg['engine_mode']}，主题={cfg.get('theme', 'light')}，LLM={'启用' if cfg['llm_enabled'] else '关闭'}",
         )
 
-    def _build_plan_panel(self) -> QGroupBox:
-        plan = QGroupBox("分析方案")
-        plan.setMinimumWidth(330)
-        plan.setMaximumWidth(520)
+    def toggle_theme(self) -> str:
+        """一键在浅色柔和 / 深色护眼主题间实时切换。"""
+        next_mode = "light" if is_dark_theme() else "dark"
+        return self.apply_theme(next_mode, persist=True)
+
+    def apply_theme(self, mode: str, *, persist: bool = True) -> str:
+        """应用指定主题并实时刷新样式表、矢量图标、进度条轨道、芯片配色与结果 HTML。"""
+        applied = set_theme_mode(mode)
+        dark = applied == "dark"
+        tok = theme_tokens(applied)
+        self.setStyleSheet(build_stylesheet(applied))
+        if hasattr(self, "step_progress"):
+            self.step_progress.set_colors(fill_color=tok["mint"], track_color=tok["side_progress_track"])
+        if hasattr(self, "task_progress"):
+            self.task_progress.set_colors(fill_color=tok["indigo"], track_color=tok["progress_track"])
+        self._refresh_theme_icons()
+        for chip in self.findChildren(SoftIconChip):
+            chip._apply_style(chip._hover_t)
+            chip.update()
+        if hasattr(self, "table"):
+            self.table.viewport().update()
+        if self.last_result is not None:
+            self._rerender_current_result()
+        if persist:
+            self._save_user_prefs()
+        self.update()
+        return applied
+
+    def _refresh_theme_icons(self) -> None:
+        """按当前浅/深主题重新着色全部按钮矢量图标，确保深色模式下同样清晰锐利。"""
+        dark = is_dark_theme()
+        fg = "#cbd5e1" if dark else "#475569"
+        accent = "#a5b4fc" if dark else "#4338ca"
+        muted = "#94a3b8" if dark else "#64748b"
+        dis = "#475569" if dark else "#94a3b8"
+
+        if hasattr(self, "theme_toggle_btn"):
+            if dark:
+                self.theme_toggle_btn.setIcon(vector_icon("sun", "#fbbf24", active_color="#fde68a", size=15))
+                self.theme_toggle_btn.setToolTip("当前为深色护眼主题，点击切换为浅色柔和主题")
+            else:
+                self.theme_toggle_btn.setIcon(vector_icon("moon", "#475569", active_color="#4f46e5", size=15))
+                self.theme_toggle_btn.setToolTip("当前为浅色柔和主题，点击切换为深色护眼主题")
+            self.theme_toggle_btn.setIconSize(QSize(15, 15))
+
+        mapping = (
+            ("settings_button", "settings", fg, accent, 14),
+            ("browse_button", "folder", accent, accent, 13),
+            ("recent_files_button", "clock", fg, accent, 13),
+            ("design_button", "flask", fg, accent, 13),
+            ("doe_analysis_button", "chart", fg, accent, 13),
+            ("history_button", "clock", fg, accent, 13),
+            ("scope_button", "filter", fg, accent, 13),
+            ("choose_output_button", "folder", fg, accent, 13),
+            ("plan_button", "wand", accent, accent, 13),
+            ("open_report_button", "folder", fg, accent, 14),
+            ("export_button", "export", fg, accent, 14),
+            ("fs_open_report_btn", "folder", fg, accent, 13),
+            ("fs_export_btn", "export", fg, accent, 13),
+            ("copy_summary_btn", "copy", fg, accent, 13),
+        )
+        for attr, icon_name, col, act_col, sz in mapping:
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.setIcon(vector_icon(icon_name, col, disabled_color=dis, active_color=act_col, size=sz))
+
+        if hasattr(self, "sidebar_toggle_btn"):
+            chev = "chevron_right" if self.is_sidebar_collapsed else "chevron_left"
+            self.sidebar_toggle_btn.setIcon(vector_icon(chev, muted, active_color=accent, size=14))
+        if hasattr(self, "spec_toggle_btn"):
+            chev = "chevron_down" if self.spec_wrap.isVisible() else "chevron_right"
+            self.spec_toggle_btn.setIcon(vector_icon(chev, muted, active_color=accent, size=13))
+        if hasattr(self, "result_expand_btn") and not self.is_result_expanded:
+            self.result_expand_btn.setIcon(vector_icon("expand", fg, active_color=accent, size=13))
+        if hasattr(self, "result_fullscreen_btn") and not self.is_result_fullscreen:
+            self.result_fullscreen_btn.setIcon(vector_icon("maximize", fg, active_color=accent, size=13))
+        if hasattr(self, "preview_empty_card") and self.preview_empty_card.action_button is not None:
+            self.preview_empty_card.action_button.setIcon(vector_icon("folder", accent, size=14))
+
+    def _build_plan_panel(self) -> QFrame:
+        plan = QFrame()
+        plan.setObjectName("workspacePane")
+        plan.setMinimumWidth(346)
+        plan.setMaximumWidth(540)
         self.plan_box = plan
         plan_layout = QVBoxLayout(plan)
-        plan_layout.setContentsMargins(12, 16, 12, 12)
-        plan_layout.setSpacing(8)
+        plan_layout.setContentsMargins(16, 12, 14, 12)
+        plan_layout.setSpacing(7)
+
+        plan_head, _, _ = build_card_header("分析方案", glyph="sliders", variant="indigo", chip_size=26)
+        plan_layout.addLayout(plan_head)
 
         self.mode_tabs = QTabWidget()
         self.mode_tabs.addTab(self._build_explore_tab(), "智能探索")
         self.mode_tabs.addTab(self._build_classic_tab(), "经典单方法")
+        self.mode_tabs.currentChanged.connect(self._on_mode_tab_changed)
         plan_layout.addWidget(self.mode_tabs, 1)
 
         plan_layout.addWidget(self._build_shared_options_bar())
 
         utility = QHBoxLayout()
+        utility.setSpacing(7)
         self.open_report_button = QPushButton("打开报告目录")
+        self.open_report_button.setIcon(vector_icon("folder", "#475569", size=14))
+        self.open_report_button.setIconSize(QSize(14, 14))
         self.open_report_button.setEnabled(False)
         self.open_report_button.clicked.connect(self.open_report_dir)
         self.export_button = QPushButton("导出报告")
+        self.export_button.setIcon(vector_icon("export", "#475569", size=14))
+        self.export_button.setIconSize(QSize(14, 14))
+        self.export_button.setToolTip("导出 Word / Excel / PDF 分析报告 (Ctrl+E)")
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(self.export_all)
         utility.addWidget(self.open_report_button)
         utility.addWidget(self.export_button)
         plan_layout.addLayout(utility)
 
-        self.task_progress = QProgressBar()
+        tok = theme_tokens()
+        self.task_progress = SmoothProgressBar(fill_color=tok["indigo"], track_color=tok["progress_track"])
         self.task_progress.setRange(0, 100)
         self.task_progress.setValue(0)
         self.task_progress.setTextVisible(False)
@@ -679,33 +894,120 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         root.setObjectName("appRoot")
         self.setCentralWidget(root)
         page = QVBoxLayout(root)
-        page.setContentsMargins(14, 12, 14, 12)
-        page.setSpacing(10)
+        page.setContentsMargins(16, 12, 16, 12)
+        page.setSpacing(8)
         self.page_layout = page
 
         page.addWidget(self._build_header())
-        page.addWidget(self._build_source_bar())
+
+        body_row = QHBoxLayout()
+        body_row.setContentsMargins(0, 0, 0, 0)
+        body_row.setSpacing(10)
+        body_row.addWidget(self._build_sidebar(), 0)
+
+        # 一体化云白主工作区：包含数据源控制条 + 分析方案 + 预览与结果，全界面唯一柔和外投影，彻底消除模块割裂与阴影叠加
+        workspace_card = SoftCard(hover_glow=False)
+        workspace_card.setObjectName("workspaceCard")
+        ws_layout = QVBoxLayout(workspace_card)
+        ws_layout.setContentsMargins(0, 0, 0, 0)
+        ws_layout.setSpacing(0)
+        ws_layout.addWidget(self._build_source_bar(), 0)
 
         split = QSplitter(Qt.Orientation.Horizontal)
         split.setChildrenCollapsible(False)
         self.main_splitter = split
-        split.addWidget(self._build_sidebar())
         split.addWidget(self._build_plan_panel())
         split.addWidget(self._build_right_panels())
-        page.addWidget(split, 1)
+        ws_layout.addWidget(split, 1)
+
+        self.workspace_shell = wrap_soft_card(workspace_card, pad_left=8, pad_top=6, pad_right=10, pad_bottom=14)
+        body_row.addWidget(self.workspace_shell, 1)
+        page.addLayout(body_row, 1)
+
+        self.drop_overlay = DropOverlay(root)
 
         self._fs_toggle_shortcut = QShortcut(QKeySequence("F11"), self)
         self._fs_toggle_shortcut.activated.connect(lambda: self.toggle_result_fullscreen())
         self._fs_exit_shortcut = QShortcut(QKeySequence("Escape"), self)
         self._fs_exit_shortcut.setEnabled(False)
         self._fs_exit_shortcut.activated.connect(self.exit_result_fullscreen)
+        self._open_file_shortcut = QShortcut(QKeySequence("Ctrl+O"), self)
+        self._open_file_shortcut.activated.connect(self._shortcut_open_file)
+        self._run_shortcut = QShortcut(QKeySequence("Ctrl+Return"), self)
+        self._run_shortcut.activated.connect(self.rerun_current_mode)
+        self._run_enter_shortcut = QShortcut(QKeySequence("Ctrl+Enter"), self)
+        self._run_enter_shortcut.activated.connect(self.rerun_current_mode)
+        self._export_shortcut = QShortcut(QKeySequence("Ctrl+E"), self)
+        self._export_shortcut.activated.connect(self._shortcut_export)
+        self._sidebar_shortcut = QShortcut(QKeySequence("Ctrl+B"), self)
+        self._sidebar_shortcut.activated.connect(self._shortcut_toggle_sidebar)
+        self._settings_shortcut = QShortcut(QKeySequence("Ctrl+,"), self)
+        self._settings_shortcut.activated.connect(self._shortcut_open_settings)
 
-        self.setStyleSheet(STYLE)
+        self.setStyleSheet(build_stylesheet())
         for button in self.findChildren(QPushButton):
             button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._refresh_theme_icons()
+        self._install_soft_input_animations()
         self.method_changed(self.method_combo.currentText())
         self._configuration_changed()
         self._update_stepper(0)
+
+    def _shortcut_open_file(self) -> None:
+        if self.active_worker is None and self.browse_button.isEnabled():
+            self.choose_file()
+
+    def _shortcut_export(self) -> None:
+        if self.active_worker is None and self.export_button.isEnabled():
+            self.export_all()
+
+    def _shortcut_toggle_sidebar(self) -> None:
+        if not self.is_result_fullscreen and not self.is_result_expanded:
+            self.toggle_sidebar()
+
+    def _shortcut_open_settings(self) -> None:
+        if self.active_worker is None and self.settings_button.isEnabled():
+            self.open_settings_dialog()
+
+    def rerun_current_mode(self) -> bool:
+        """按当前所处模式（智能探索 / 经典单方法）立即执行分析，供快捷键 Ctrl+Enter 与过期横幅按钮复用。"""
+        if self.active_worker is not None or self.df is None:
+            return False
+        if self.mode_tabs.currentIndex() == 0:
+            if self.run_plan_button.isEnabled():
+                self.start_smart_plan()
+                return True
+            return False
+        if self.run_button.isEnabled():
+            self.start_analysis()
+            return True
+        return False
+
+    def _install_soft_input_animations(self) -> None:
+        """为主要输入控件挂载 300ms Soft UI 聚焦柔光外环过渡动画。"""
+        self._input_animators = []
+        for field in (
+            self.intent_edit,
+            self.spec_lsl,
+            self.spec_usl,
+            self.spec_target,
+            self.spec_subgroup,
+            self.explore_target_combo,
+            self.explore_group_combo,
+            self.method_combo,
+        ):
+            self._input_animators.append(SoftInputFocusAnimator(field))
+        self._input_animators.append(
+            SoftInputFocusAnimator(self.explore_factor_search, radius=11, padding="3px 12px")
+        )
+        self._input_animators.append(
+            SoftInputFocusAnimator(self.alpha_edit, rest_bg="#ffffff", radius=9, padding="2px 8px")
+        )
+
+    def _on_mode_tab_changed(self, index: int) -> None:
+        widget = self.mode_tabs.widget(index)
+        if widget is not None and self.isVisible():
+            fade_in_widget(widget, duration=240)
 
     # ------------------------------------------------------------------
     # 最近文件与输出目录管理
@@ -974,7 +1276,10 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
             return
         self.summary_row_label.setText("⚠ " + alert["reason"])
         self.exclude_summary_row_btn.setVisible(alert.get("suggested_filter") is not None)
-        self.summary_row_banner.setVisible(True)
+        if self.isVisible():
+            animate_banner_visible(self.summary_row_banner, True)
+        else:
+            self.summary_row_banner.setVisible(True)
         log_progress(log, "警告", alert["reason"], level=logging.WARNING)
 
     def exclude_detected_summary_row(self):
@@ -1170,6 +1475,22 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         self.select_all_factors_btn.setEnabled(enabled and has_profiles)
         self.clear_factors_btn.setEnabled(enabled and has_profiles)
         self.explore_factor_search.setEnabled(enabled and has_profiles)
+        for btn_name in (
+            "spec_toggle_btn",
+            "reset_analyses_btn",
+            "all_analyses_btn",
+            "clear_analyses_btn",
+            "reset_charts_btn",
+            "all_charts_btn",
+            "clear_charts_btn",
+        ):
+            btn = getattr(self, btn_name, None)
+            if btn is not None:
+                btn.setEnabled(enabled and has_profiles)
+        if hasattr(self, "rerun_stale_btn"):
+            self.rerun_stale_btn.setEnabled(enabled)
+        if hasattr(self, "copy_summary_btn"):
+            self.copy_summary_btn.setEnabled(enabled and self.last_result is not None)
         for field in (self.spec_lsl, self.spec_usl, self.spec_target, self.spec_subgroup):
             field.setEnabled(enabled)
         for box, _spec in self.plan_analysis_checks:
@@ -1268,6 +1589,8 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         self._hide_progress_timer.stop()
         self._spec_debounce_timer.stop()
         self._resize_render_timer.stop()
+        if hasattr(self, "_table_reflow_timer"):
+            self._table_reflow_timer.stop()
         log_progress(log, "退出", "工作台窗口已关闭")
         event.accept()
 
@@ -1276,7 +1599,7 @@ def main():
     setup_logging(console_level=logging.INFO)
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("AI 数据分析工作台")
-    app.setStyle("Fusion")
+    app.setStyle(SoftUIStyle("Fusion"))
     window = QtWorkbench()
     screen = window.screen() or app.primaryScreen()
     if screen is not None:

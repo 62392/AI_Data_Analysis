@@ -5,36 +5,65 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, Qt, QUrl
+from PySide6.QtCore import QEvent, QObject, QSize, QTimer, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QImageReader
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QMessageBox,
     QPushButton,
     QSplitter,
+    QStackedWidget,
     QTableView,
     QTextBrowser,
     QVBoxLayout,
 )
 
 from .. import report as report_module
-from ..common import clean_label, log_progress
+from ..common import clean_label, format_metric_value, log_progress
 from ..export import _chart_label, export_report
+from ..interpret import format_interpretation_text
+from .animations import animate_banner_visible, fade_in_widget, pulse_status_pill
 from .dialogs import (
     ChartViewerDialog,
+    ColumnProfileDialog,
     DesignDialog,
     ExportDialog,
     HistoryDialog,
     open_local_path,
 )
+from .icons import vector_icon
 from .result_html import render_analysis_html, render_doe_html
-from .widgets import CallableWorker, DataFramePreviewModel, DesignWorker, ElidedLabel
+from .theme import is_dark_theme
+from .widgets import (
+    CallableWorker,
+    CopyableTableView,
+    DataFramePreviewModel,
+    DesignWorker,
+    ElidedLabel,
+    EmptyStateCard,
+    SoftCard,
+    build_card_header,
+    wrap_soft_card,
+)
 
 log = logging.getLogger("workbench.ui")
+
+
+class _ViewportResizeRelay(QObject):
+    """监听表格视口尺寸变化，触发防抖后的列宽均衡重排。"""
+
+    def __init__(self, callback, parent=None):
+        super().__init__(parent)
+        self._callback = callback
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        if event.type() == QEvent.Type.Resize:
+            self._callback()
+        return super().eventFilter(obj, event)
 
 
 class ResultPanelMixin:
@@ -46,20 +75,14 @@ class ResultPanelMixin:
         right.setChildrenCollapsible(False)
         self.right_splitter = right
 
-        preview_box = QGroupBox("当前范围预览与数据体检")
-        self.preview_box = preview_box
-        preview_layout = QVBoxLayout(preview_box)
-        preview_layout.setContentsMargins(12, 14, 12, 10)
-        preview_layout.setSpacing(6)
+        preview_card = QFrame()
+        preview_card.setObjectName("workspacePane")
+        self.preview_box = preview_card
+        preview_layout = QVBoxLayout(preview_card)
+        preview_layout.setContentsMargins(16, 12, 16, 10)
+        preview_layout.setSpacing(8)
 
-        preview_bar = QHBoxLayout()
-        preview_bar.setContentsMargins(0, 0, 0, 0)
-        preview_bar.setSpacing(6)
-        self.preview_label = QLabel("选择文件后显示数据预览")
-        self.preview_label.setObjectName("muted")
-        self.preview_label.setWordWrap(True)
-        preview_bar.addWidget(self.preview_label, 1)
-
+        preview_head, _, _ = build_card_header("数据预览与全表体检", glyph="table", variant="mint", chip_size=26)
         self.preview_head_btn = QPushButton("前 200 行")
         self.preview_head_btn.setObjectName("miniButton")
         self.preview_head_btn.setCheckable(True)
@@ -72,9 +95,14 @@ class ResultPanelMixin:
         self.preview_tail_btn.setChecked(False)
         self.preview_tail_btn.setEnabled(False)
         self.preview_tail_btn.clicked.connect(lambda: self.set_preview_mode("tail"))
-        preview_bar.addWidget(self.preview_head_btn, 0)
-        preview_bar.addWidget(self.preview_tail_btn, 0)
-        preview_layout.addLayout(preview_bar)
+        preview_head.addWidget(self.preview_head_btn, 0)
+        preview_head.addWidget(self.preview_tail_btn, 0)
+        preview_layout.addLayout(preview_head)
+
+        self.preview_label = QLabel("选择或拖入数据文件后显示数据预览")
+        self.preview_label.setObjectName("muted")
+        self.preview_label.setWordWrap(True)
+        preview_layout.addWidget(self.preview_label)
 
         self.profile_summary_label = QLabel("")
         self.profile_summary_label.setObjectName("sideInfo")
@@ -86,8 +114,8 @@ class ResultPanelMixin:
         self.summary_row_banner.setObjectName("warningBanner")
         self.summary_row_banner.setVisible(False)
         banner_row = QHBoxLayout(self.summary_row_banner)
-        banner_row.setContentsMargins(9, 6, 9, 6)
-        banner_row.setSpacing(6)
+        banner_row.setContentsMargins(12, 8, 12, 8)
+        banner_row.setSpacing(8)
         self.summary_row_label = QLabel("")
         self.summary_row_label.setObjectName("warningText")
         self.summary_row_label.setWordWrap(True)
@@ -103,70 +131,120 @@ class ResultPanelMixin:
         banner_row.addWidget(self.exclude_summary_row_btn, 0)
         preview_layout.addWidget(self.summary_row_banner)
 
-        self.table = QTableView()
+        self.table = CopyableTableView()
         self.table.setAlternatingRowColors(True)
         self.table.setSortingEnabled(False)
-        self.table.verticalHeader().setDefaultSectionSize(26)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setShowGrid(True)
+        self.table.verticalHeader().setDefaultSectionSize(28)
+        self.table.horizontalHeader().setStretchLastSection(False)
         self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.table.horizontalHeader().setToolTip("双击任意列头可查看该列的完整分布与统计体检卡片")
+        self.table.horizontalHeader().sectionDoubleClicked.connect(self.open_column_profile)
+        self.table.copied.connect(self._on_table_copied)
+        self.table.inspect_column_requested.connect(self.open_column_profile)
         self.table_model = DataFramePreviewModel(self)
         self.table.setModel(self.table_model)
-        preview_layout.addWidget(self.table, 1)
-        right.addWidget(preview_box)
+        self._table_reflow_timer = QTimer(self)
+        self._table_reflow_timer.setSingleShot(True)
+        self._table_reflow_timer.setInterval(40)
+        self._table_reflow_timer.timeout.connect(self._resize_preview_columns)
+        self._table_viewport_relay = _ViewportResizeRelay(self._schedule_preview_column_reflow, self.table)
+        self.table.viewport().installEventFilter(self._table_viewport_relay)
 
-        result_box = QGroupBox("分析结果与解读")
-        self.result_box = result_box
-        result_layout = QVBoxLayout(result_box)
-        result_layout.setContentsMargins(12, 14, 12, 10)
+        self.preview_empty_card = EmptyStateCard(
+            icon_name="upload",
+            variant="mint",
+            title="拖入数据文件，或点击下方按钮导入",
+            description="自动完成全表列体检、偏态离群检测与汇总行防呆校验",
+            badges=(".xlsx", ".xlsm", ".csv"),
+            action_text="选择数据文件",
+            action_callback=self.choose_file,
+        )
+        self.preview_stack = QStackedWidget()
+        self.preview_stack.addWidget(self.preview_empty_card)
+        self.preview_stack.addWidget(self.table)
+        self.preview_stack.setCurrentIndex(0)
+        preview_layout.addWidget(self.preview_stack, 1)
+        right.addWidget(self.preview_box)
+
+        result_card = QFrame()
+        result_card.setObjectName("workspacePane")
+        self.result_box = result_card
+        result_layout = QVBoxLayout(result_card)
+        result_layout.setContentsMargins(16, 12, 16, 14)
         result_layout.setSpacing(8)
 
-        result_toolbar = QHBoxLayout()
-        result_toolbar.setContentsMargins(0, 0, 0, 0)
-        result_toolbar.setSpacing(6)
-        self.result_meta_label = ElidedLabel("尚未生成分析结果", elide_mode=Qt.TextElideMode.ElideRight)
-        self.result_meta_label.setObjectName("muted")
-        result_toolbar.addWidget(self.result_meta_label, 1)
+        result_head, _, _ = build_card_header("分析结果与 AI 解读", glyph="sparkles", variant="indigo", chip_size=26)
+        result_head.setSpacing(6)
+
+        self.copy_summary_btn = QPushButton("复制")
+        self.copy_summary_btn.setObjectName("miniButton")
+        self.copy_summary_btn.setIcon(vector_icon("copy", "#475569", active_color="#4338ca", size=13))
+        self.copy_summary_btn.setIconSize(QSize(13, 13))
+        self.copy_summary_btn.setToolTip("一键复制核心指标、结论与 AI 解读摘要到剪贴板")
+        self.copy_summary_btn.setEnabled(False)
+        self.copy_summary_btn.clicked.connect(self.copy_result_summary)
+        result_head.addWidget(self.copy_summary_btn)
 
         self.fs_open_report_btn = QPushButton("打开目录")
         self.fs_open_report_btn.setObjectName("miniButton")
+        self.fs_open_report_btn.setIcon(vector_icon("folder", "#475569", size=13))
+        self.fs_open_report_btn.setIconSize(QSize(13, 13))
         self.fs_open_report_btn.setVisible(False)
         self.fs_open_report_btn.setEnabled(False)
         self.fs_open_report_btn.clicked.connect(self.open_report_dir)
-        result_toolbar.addWidget(self.fs_open_report_btn)
+        result_head.addWidget(self.fs_open_report_btn)
 
         self.fs_export_btn = QPushButton("导出报告")
         self.fs_export_btn.setObjectName("miniButton")
+        self.fs_export_btn.setIcon(vector_icon("export", "#475569", size=13))
+        self.fs_export_btn.setIconSize(QSize(13, 13))
         self.fs_export_btn.setVisible(False)
         self.fs_export_btn.setEnabled(False)
         self.fs_export_btn.clicked.connect(self.export_all)
-        result_toolbar.addWidget(self.fs_export_btn)
+        result_head.addWidget(self.fs_export_btn)
 
-        self.result_expand_btn = QPushButton("⤢ 展开视图")
+        self.result_expand_btn = QPushButton("展开")
         self.result_expand_btn.setObjectName("miniButton")
+        self.result_expand_btn.setIcon(vector_icon("expand", "#475569", active_color="#4338ca", size=13))
+        self.result_expand_btn.setIconSize(QSize(13, 13))
         self.result_expand_btn.setToolTip("在当前窗口内最大化结果区，不切换系统全屏（按 Esc 恢复）")
         self.result_expand_btn.clicked.connect(lambda: self.toggle_result_expanded())
-        result_toolbar.addWidget(self.result_expand_btn)
+        result_head.addWidget(self.result_expand_btn)
 
-        self.result_fullscreen_btn = QPushButton("⛶ 全屏查看")
+        self.result_fullscreen_btn = QPushButton("全屏查看")
         self.result_fullscreen_btn.setObjectName("miniButton")
+        self.result_fullscreen_btn.setIcon(vector_icon("maximize", "#475569", active_color="#4338ca", size=13))
+        self.result_fullscreen_btn.setIconSize(QSize(13, 13))
         self.result_fullscreen_btn.setToolTip("系统全屏查看「分析结果与解读」与高清图表（快捷键 F11，按 Esc 退出）")
         self.result_fullscreen_btn.clicked.connect(lambda: self.toggle_result_fullscreen())
-        result_toolbar.addWidget(self.result_fullscreen_btn)
-        result_layout.addLayout(result_toolbar)
+        result_head.addWidget(self.result_fullscreen_btn)
+        result_layout.addLayout(result_head)
+
+        self.result_meta_label = ElidedLabel("尚未生成分析结果", elide_mode=Qt.TextElideMode.ElideRight)
+        self.result_meta_label.setObjectName("muted")
+        result_layout.addWidget(self.result_meta_label)
 
         self.result_stale_banner = QFrame()
         self.result_stale_banner.setObjectName("staleBanner")
         self.result_stale_banner.setVisible(False)
         stale_row = QHBoxLayout(self.result_stale_banner)
-        stale_row.setContentsMargins(9, 5, 9, 5)
-        stale_row.setSpacing(6)
+        stale_row.setContentsMargins(12, 8, 12, 8)
+        stale_row.setSpacing(8)
         self.result_stale_label = QLabel("配置已变更，当前保留展示上一轮结果；重新运行即可更新。")
         self.result_stale_label.setObjectName("staleText")
         self.result_stale_label.setWordWrap(True)
         stale_row.addWidget(self.result_stale_label, 1)
+        self.rerun_stale_btn = QPushButton("立即重跑")
+        self.rerun_stale_btn.setObjectName("miniAccentButton")
+        self.rerun_stale_btn.setIcon(vector_icon("play", "#ffffff", size=12))
+        self.rerun_stale_btn.setIconSize(QSize(12, 12))
+        self.rerun_stale_btn.setToolTip("按最新配置立即重新运行分析 (Ctrl+Enter)")
+        self.rerun_stale_btn.clicked.connect(self.rerun_current_mode)
+        stale_row.addWidget(self.rerun_stale_btn, 0)
         self.dismiss_stale_btn = QPushButton("知道了")
         self.dismiss_stale_btn.setObjectName("miniButton")
-        self.dismiss_stale_btn.clicked.connect(lambda: self.result_stale_banner.setVisible(False))
+        self.dismiss_stale_btn.clicked.connect(lambda: animate_banner_visible(self.result_stale_banner, False))
         stale_row.addWidget(self.dismiss_stale_btn, 0)
         result_layout.addWidget(self.result_stale_banner)
 
@@ -174,25 +252,48 @@ class ResultPanelMixin:
         self.result_view.setOpenLinks(False)
         self.result_view.anchorClicked.connect(self._on_result_anchor_clicked)
         self.result_view.setPlaceholderText(
-            "运行分析后，统计结果、结论和 AI 解读会显示在这里。可点击图表放大复制，或点击右上角「展开视图 / 全屏查看」浏览。"
+            "运行分析后，统计结果、结论和 AI 解读会显示在这里。"
         )
-        result_layout.addWidget(self.result_view, 1)
-        right.addWidget(result_box)
+        self.result_empty_card = EmptyStateCard(
+            icon_name="sparkles",
+            variant="indigo",
+            title="准备就绪，等待生成分析报告",
+            description="在左侧配置目标变量与因子（或输入意图）后运行，即可查看指标、图表与 AI 解读",
+            badges=("点击图表可放大复制", "支持 Word / Excel / PDF 导出"),
+            subtle=True,
+        )
+        self.result_stack = QStackedWidget()
+        self.result_stack.addWidget(self.result_empty_card)
+        self.result_stack.addWidget(self.result_view)
+        self.result_stack.setCurrentIndex(0)
+        self.result_view.textChanged.connect(self._sync_result_stack)
+        result_layout.addWidget(self.result_stack, 1)
+        right.addWidget(self.result_box)
         return right
+
+    def _sync_result_stack(self) -> None:
+        if hasattr(self, "result_stack"):
+            has_content = not self.result_view.document().isEmpty()
+            self.result_stack.setCurrentIndex(1 if has_content else 0)
 
     def set_preview_mode(self, mode: str) -> None:
         """在「前 200 行」与「后 100 行」数据预览切片之间切换。"""
         target = "tail" if mode == "tail" else "head"
+        changed = target != self.preview_mode
         self.preview_mode = target
         self.preview_head_btn.setChecked(target == "head")
         self.preview_tail_btn.setChecked(target == "tail")
         self._refresh_preview_table()
+        if changed and self.isVisible():
+            fade_in_widget(self.table, duration=200)
 
     def _refresh_preview_table(self) -> None:
         if self.scope_df is None or self.df is None:
             self.table_model.clear()
             self.preview_head_btn.setEnabled(False)
             self.preview_tail_btn.setEnabled(False)
+            if hasattr(self, "preview_stack"):
+                self.preview_stack.setCurrentIndex(0)
             return
         total_scope = len(self.scope_df)
         self.preview_head_btn.setEnabled(total_scope > 0)
@@ -222,9 +323,87 @@ class ResultPanelMixin:
             column_profiles=self.column_profiles if len(self.column_profiles) == len(frame.columns) else None,
             highlight_rows=highlight_rows,
         )
+        if hasattr(self, "preview_stack"):
+            self.preview_stack.setCurrentIndex(1 if total_scope > 0 else 0)
+        self._resize_preview_columns()
         self.preview_label.setText(
             f"{slice_desc} · 当前范围 {total_scope:,} / {len(self.df):,} 行 · {len(frame.columns)} 列"
         )
+
+    def _schedule_preview_column_reflow(self) -> None:
+        if hasattr(self, "_table_reflow_timer") and self.table_model.columnCount() > 0:
+            self._table_reflow_timer.start()
+
+    def _resize_preview_columns(self) -> None:
+        """根据表格视口实时宽度自适应均衡列宽，避免宽屏右侧留白或末列数值被裁切。"""
+        col_count = self.table_model.columnCount()
+        if col_count <= 0 or col_count > 40 or self.table_model.rowCount() <= 0:
+            return
+        header = self.table.horizontalHeader()
+        header.setStretchLastSection(False)
+        self.table.resizeColumnsToContents()
+        widths = [max(72, min(220, header.sectionSize(i) + 18)) for i in range(col_count)]
+        avail_w = max(240, self.table.viewport().width() - 2)
+        total_w = sum(widths)
+        fits_viewport = total_w < avail_w
+        if fits_viewport:
+            extra_total = avail_w - total_w
+            per_col = extra_total // col_count
+            rem = extra_total % col_count
+            widths = [w + per_col + (rem if i == col_count - 1 else 0) for i, w in enumerate(widths)]
+        for col_i, w in enumerate(widths):
+            header.resizeSection(col_i, w)
+        header.setStretchLastSection(fits_viewport)
+
+    def _on_table_copied(self, rows: int, cols: int) -> None:
+        self.status_label.setText(f"已复制 {rows} 行 × {cols} 列到剪贴板（可直接粘贴进 Excel）")
+        if self.isVisible():
+            pulse_status_pill(self.status_label)
+
+    def open_column_profile(self, col_index: int, *, exec_dialog: bool = True) -> ColumnProfileDialog | None:
+        """双击预览表列头或右键菜单打开单列完整体检卡片弹窗。"""
+        frame = self.scope_df if (self.scope_df is not None and not self.scope_df.empty) else self.df
+        if frame is None or not (0 <= col_index < len(frame.columns)):
+            return None
+        profile = (
+            self.column_profiles[col_index]
+            if 0 <= col_index < len(self.column_profiles)
+            else None
+        )
+        dialog = ColumnProfileDialog(
+            frame,
+            col_index,
+            profile=profile,
+            on_assign_role=self._assign_column_role,
+            parent=self,
+        )
+        if exec_dialog:
+            dialog.exec()
+        return dialog
+
+    def _assign_column_role(self, role: str, col_index: int) -> None:
+        """从单列体检弹窗一键将某列设为目标 Y / 候选因子 X / 分组列。"""
+        if self.scope_df is None or not (0 <= col_index < len(self.scope_df.columns)):
+            return
+        col_name = clean_label(self.scope_df.columns[col_index]) or str(self.scope_df.columns[col_index])
+        self.mode_tabs.setCurrentIndex(0)
+        if role == "target":
+            pos = self.explore_target_combo.findData(col_index)
+            if pos >= 0:
+                self.explore_target_combo.setCurrentIndex(pos)
+                self.status_label.setText(f"已将「{col_name}」设为目标变量 Y")
+        elif role == "factor":
+            for i in range(self.explore_factors_list.count()):
+                item = self.explore_factors_list.item(i)
+                if item.data(Qt.ItemDataRole.UserRole) == col_index:
+                    item.setSelected(True)
+                    break
+            self.status_label.setText(f"已将「{col_name}」加入候选因子 X")
+        elif role == "group":
+            pos = self.explore_group_combo.findData(col_index)
+            if pos >= 0:
+                self.explore_group_combo.setCurrentIndex(pos)
+                self.status_label.setText(f"已将「{col_name}」设为分组列")
 
     def locate_detected_summary_row(self) -> None:
         """切换到表尾预览并自动滚动选中疑似合计/汇总行。"""
@@ -269,7 +448,8 @@ class ResultPanelMixin:
             self._pre_fs_main_sizes = list(self.main_splitter.sizes())
             self._pre_fs_right_sizes = list(self.right_splitter.sizes())
             self._set_result_chrome_hidden(True)
-            self.result_expand_btn.setText("⤡ 恢复布局 (Esc)")
+            self.result_expand_btn.setText("恢复布局 (Esc)")
+            self.result_expand_btn.setIcon(vector_icon("compress", "#ffffff", size=13))
             self.result_expand_btn.setObjectName("miniAccentButton")
             self.result_expand_btn.style().unpolish(self.result_expand_btn)
             self.result_expand_btn.style().polish(self.result_expand_btn)
@@ -277,8 +457,11 @@ class ResultPanelMixin:
             self._fs_exit_shortcut.setEnabled(True)
             log_progress(log, "界面", "已展开「分析结果与解读」窗口内视图（按 Esc 恢复）")
         else:
+            fg = "#cbd5e1" if is_dark_theme() else "#475569"
+            act = "#a5b4fc" if is_dark_theme() else "#4338ca"
             self._set_result_chrome_hidden(False)
-            self.result_expand_btn.setText("⤢ 展开视图")
+            self.result_expand_btn.setText("展开")
+            self.result_expand_btn.setIcon(vector_icon("expand", fg, active_color=act, size=13))
             self.result_expand_btn.setObjectName("miniButton")
             self.result_expand_btn.style().unpolish(self.result_expand_btn)
             self.result_expand_btn.style().polish(self.result_expand_btn)
@@ -291,6 +474,8 @@ class ResultPanelMixin:
             log_progress(log, "界面", "已恢复标准工作台布局")
 
         QTimer.singleShot(0, self._rerender_current_result)
+        if self.isVisible():
+            fade_in_widget(self.result_box, duration=220)
         return self.is_result_expanded
 
     def toggle_result_fullscreen(self, enabled: bool | None = None) -> bool:
@@ -305,7 +490,8 @@ class ResultPanelMixin:
                 self._pre_fs_right_sizes = list(self.right_splitter.sizes())
             else:
                 self.is_result_expanded = False
-                self.result_expand_btn.setText("⤢ 展开视图")
+                self.result_expand_btn.setText("展开")
+                self.result_expand_btn.setIcon(vector_icon("expand", "#475569", active_color="#4338ca", size=13))
                 self.result_expand_btn.setObjectName("miniButton")
                 self.result_expand_btn.style().unpolish(self.result_expand_btn)
                 self.result_expand_btn.style().polish(self.result_expand_btn)
@@ -313,7 +499,8 @@ class ResultPanelMixin:
             self._pre_fs_geometry = self.normalGeometry() if self.isMaximized() else self.geometry()
             self._set_result_chrome_hidden(True)
             self.result_expand_btn.setVisible(False)
-            self.result_fullscreen_btn.setText("✕ 退出全屏 (Esc)")
+            self.result_fullscreen_btn.setText("退出全屏 (Esc)")
+            self.result_fullscreen_btn.setIcon(vector_icon("close", "#ffffff", size=13))
             self.result_fullscreen_btn.setObjectName("miniAccentButton")
             self.result_fullscreen_btn.style().unpolish(self.result_fullscreen_btn)
             self.result_fullscreen_btn.style().polish(self.result_fullscreen_btn)
@@ -322,9 +509,12 @@ class ResultPanelMixin:
             self.showFullScreen()
             log_progress(log, "界面", "已进入「分析结果与解读」全屏模式（按 Esc 或 F11 退出）")
         else:
+            fg = "#cbd5e1" if is_dark_theme() else "#475569"
+            act = "#a5b4fc" if is_dark_theme() else "#4338ca"
             self._set_result_chrome_hidden(False)
             self.result_expand_btn.setVisible(True)
-            self.result_fullscreen_btn.setText("⛶ 全屏查看")
+            self.result_fullscreen_btn.setText("全屏查看")
+            self.result_fullscreen_btn.setIcon(vector_icon("maximize", fg, active_color=act, size=13))
             self.result_fullscreen_btn.setObjectName("miniButton")
             self.result_fullscreen_btn.style().unpolish(self.result_fullscreen_btn)
             self.result_fullscreen_btn.style().polish(self.result_fullscreen_btn)
@@ -373,10 +563,80 @@ class ResultPanelMixin:
 
     def open_chart_viewer(self, chart_path: str | Path) -> ChartViewerDialog:
         path = Path(chart_path)
+        all_charts = [
+            Path(p) for p in ((self.last_result or {}).get("charts") or []) if Path(p).is_file()
+        ]
+        cur_idx = 0
+        if all_charts:
+            resolved = path.resolve()
+            for i, p in enumerate(all_charts):
+                if p.resolve() == resolved:
+                    cur_idx = i
+                    break
+        else:
+            all_charts = [path]
         title = _chart_label(path)
-        dialog = ChartViewerDialog(path, title=f"图表查看 — {title}", parent=self)
+        dialog = ChartViewerDialog(
+            path,
+            title=f"图表查看 — {title}",
+            chart_paths=all_charts,
+            current_index=cur_idx,
+            parent=self,
+        )
         dialog.exec()
         return dialog
+
+    def copy_result_summary(self) -> bool:
+        """将当前分析方法、核心指标、结论与 AI 解读整理为清晰摘要并复制到剪贴板。"""
+        if not self.last_result:
+            return False
+        res = self.last_result
+        lines: list[str] = []
+        if self.last_result_kind == "doe":
+            lines.append("【DOE 试验设计】")
+            for k, v in (res.get("summary") or {}).items():
+                lines.append(f"- {k}：{v}")
+            if res.get("factor_names"):
+                lines.append(f"- 因子：{'、'.join(res['factor_names'])}")
+        else:
+            method = res.get("method") or "分析结果"
+            n_val = res.get("input", {}).get("n", "—")
+            lines.append(f"【{method}】（n={n_val}）")
+            metrics = res.get("metrics") or {}
+            if metrics:
+                lines.append("核心指标：")
+                for k, v in list(metrics.items())[:8]:
+                    lines.append(f"- {k}：{format_metric_value(v)}")
+            conclusion = str(res.get("conclusion") or "").strip()
+            if conclusion:
+                lines.append(f"\n结论：\n{conclusion}")
+            interp = format_interpretation_text(res.get("interpretation") or "").strip()
+            if interp:
+                lines.append(f"\nAI 解读与建议：\n{interp}")
+        clipboard = QApplication.clipboard()
+        if clipboard is None:
+            return False
+        clipboard.setText("\n".join(lines))
+        self.status_label.setText("已复制分析结论到剪贴板")
+        if self.isVisible():
+            pulse_status_pill(self.status_label)
+        if hasattr(self, "copy_summary_btn"):
+            self.copy_summary_btn.setText("已复制")
+            self.copy_summary_btn.setIcon(vector_icon("check", "#ffffff", size=13))
+            self.copy_summary_btn.setStyleSheet(
+                "background-color: #10b981; color: #ffffff; border: 1px solid #059669; "
+                "border-radius: 10px; font-weight: 600; padding: 3px 10px; min-height: 19px; font-size: 8.4pt;"
+            )
+            QTimer.singleShot(1400, self._reset_copy_summary_button)
+        return True
+
+    def _reset_copy_summary_button(self) -> None:
+        if hasattr(self, "copy_summary_btn"):
+            fg = "#cbd5e1" if is_dark_theme() else "#475569"
+            act = "#a5b4fc" if is_dark_theme() else "#4338ca"
+            self.copy_summary_btn.setText("复制")
+            self.copy_summary_btn.setIcon(vector_icon("copy", fg, active_color=act, size=13))
+            self.copy_summary_btn.setStyleSheet("")
 
     def _rerender_current_result(self) -> None:
         """在窗口缩放或全屏/展开切换后，按当前视口宽度重排结果页中的图表尺寸。"""
@@ -405,12 +665,18 @@ class ResultPanelMixin:
         self.export_button.setEnabled(False)
         self.fs_open_report_btn.setEnabled(False)
         self.fs_export_btn.setEnabled(False)
+        if hasattr(self, "copy_summary_btn"):
+            self.copy_summary_btn.setEnabled(False)
 
     def _invalidate_analysis_result(self):
-        """参数变更时保留上一轮报告内容并弹出温和的过期提示，避免误操作丢失结果。"""
+        """参数变更时保留上一轮报告内容并平滑展开温和的过期提示，避免误操作丢失结果。"""
         if self.last_result is None:
             return
-        self.result_stale_banner.setVisible(True)
+        if not self.result_stale_banner.isVisible():
+            if self.isVisible():
+                animate_banner_visible(self.result_stale_banner, True)
+            else:
+                self.result_stale_banner.setVisible(True)
         self.task_state_label.setText("参数已更改 · 当前保留上一轮结果，可重新运行更新")
 
     def _cached_image_size(self, path: Path) -> tuple[int, int] | None:
@@ -458,10 +724,15 @@ class ResultPanelMixin:
         self._set_idle(f"分析完成 · n={result.get('input', {}).get('n', '—')}")
         self._update_result_meta_label(result)
         self.result_view.setHtml(self._render_result_html(result))
+        if self.isVisible():
+            fade_in_widget(self.result_view, duration=300)
+            pulse_status_pill(self.status_label)
         self.open_report_button.setEnabled(True)
         self.export_button.setEnabled(True)
         self.fs_open_report_btn.setEnabled(True)
         self.fs_export_btn.setEnabled(True)
+        if hasattr(self, "copy_summary_btn"):
+            self.copy_summary_btn.setEnabled(True)
         self._update_stepper(4)
 
     def analysis_failed(self, error):
@@ -469,6 +740,8 @@ class ResultPanelMixin:
         self.run_button.setEnabled(True)
         self._set_idle("分析失败，可修改方案后重试")
         self.status_label.setText("分析失败")
+        if self.isVisible():
+            pulse_status_pill(self.status_label, peak_bg="#fdf2f8", peak_fg="#be185d")
         QMessageBox.critical(self, "分析失败", error)
 
     def open_report_dir(self):
@@ -519,10 +792,15 @@ class ResultPanelMixin:
         self._set_idle("DOE 设计已生成")
         self.result_meta_label.setText("DOE 试验设计")
         self.result_view.setHtml(self._render_doe_html(result))
+        if self.isVisible():
+            fade_in_widget(self.result_view, duration=300)
+            pulse_status_pill(self.status_label)
         self.open_report_button.setEnabled(True)
         self.export_button.setEnabled(True)
         self.fs_open_report_btn.setEnabled(True)
         self.fs_export_btn.setEnabled(True)
+        if hasattr(self, "copy_summary_btn"):
+            self.copy_summary_btn.setEnabled(True)
         self._update_stepper(4)
         log_progress(log, "完成", f"DOE 设计已生成 → {result.get('run_dir', '')}")
 
@@ -554,10 +832,15 @@ class ResultPanelMixin:
             self.last_result_kind = "doe"
             self.result_meta_label.setText("历史 DOE 设计")
             self.result_view.setHtml(self._render_doe_html(result))
+        if self.isVisible():
+            fade_in_widget(self.result_view, duration=280)
+            pulse_status_pill(self.status_label)
         self.open_report_button.setEnabled(True)
         self.export_button.setEnabled(True)
         self.fs_open_report_btn.setEnabled(True)
         self.fs_export_btn.setEnabled(True)
+        if hasattr(self, "copy_summary_btn"):
+            self.copy_summary_btn.setEnabled(True)
         label = result.get("method") or Path(run_dir).name
         self.status_label.setText(f"已加载历史报告 · {label}")
         self.task_state_label.setText(f"历史记录：{Path(run_dir).name}")
@@ -571,7 +854,22 @@ class ResultPanelMixin:
 
     def export_finished(self, paths):
         self._set_idle("报告导出完成")
-        QMessageBox.information(self, "导出完成", "\n".join(paths.values()))
+        if self.isVisible():
+            pulse_status_pill(self.status_label)
+        box = QMessageBox(self)
+        box.setWindowTitle("导出完成")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(f"已成功导出 {len(paths)} 份报告文件：")
+        box.setInformativeText("\n".join(str(p) for p in paths.values()))
+        open_btn = box.addButton("打开报告目录", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("关闭", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            first_path = next(iter(paths.values()), None)
+            if first_path and Path(first_path).parent.is_dir():
+                open_local_path(Path(first_path).parent)
+            else:
+                self.open_report_dir()
 
     def export_failed(self, error):
         log_progress(log, "错误", f"报告导出失败：{error}", level=logging.ERROR)
