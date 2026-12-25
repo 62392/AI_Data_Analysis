@@ -18,7 +18,7 @@ OUTPUT_DIR = BASE_DIR / "output"
 REPORTS_DIR = BASE_DIR / "reports"
 LOGS_DIR = BASE_DIR / "logs"
 
-CHART_DPI = 140
+CHART_DPI = 180
 FONT_FAMILY = "Microsoft YaHei"
 
 # ---------------------------------------------------------------------------

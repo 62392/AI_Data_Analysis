@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
     QListWidgetItem,
     QMessageBox,
     QPushButton,
@@ -26,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from .. import explorer, planner
 from ..common import clean_label, log_progress
-from .widgets import CancellableWorker, NoWheelComboBox
+from .widgets import CancellableWorker, CheckableFactorList, NoWheelComboBox
 
 log = logging.getLogger("workbench.ui")
 
@@ -113,13 +112,20 @@ class ExplorePanelMixin:
         factor_tools.addWidget(self.factors_count_label)
         factors_layout.addLayout(factor_tools)
 
-        self.explore_factors_list = QListWidget()
-        self.explore_factors_list.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
+        self.explore_factor_search = QLineEdit()
+        self.explore_factor_search.setObjectName("searchInput")
+        self.explore_factor_search.setClearButtonEnabled(True)
+        self.explore_factor_search.setPlaceholderText("搜索列名过滤候选因子…")
+        self.explore_factor_search.setEnabled(False)
+        factors_layout.addWidget(self.explore_factor_search)
+
+        self.explore_factors_list = CheckableFactorList()
         self.explore_factors_list.setMinimumHeight(112)
-        self.explore_factors_list.setMaximumHeight(136)
+        self.explore_factors_list.setMaximumHeight(240)
         self.explore_factors_list.itemSelectionChanged.connect(self._on_explore_vars_changed)
+        self.explore_factor_search.textChanged.connect(self.explore_factors_list.apply_filter)
         factors_layout.addWidget(self.explore_factors_list)
-        var_form.addRow("候选因子 / X（可多选，支持数值与分类列）", factors_box)
+        var_form.addRow("候选因子 / X（勾选多选，支持数值与分类列）", factors_box)
 
         self.explore_group_combo = NoWheelComboBox()
         self.explore_group_combo.setMinimumHeight(34)
@@ -209,6 +215,7 @@ class ExplorePanelMixin:
             self.select_num_factors_btn.setEnabled(False)
             self.select_all_factors_btn.setEnabled(False)
             self.clear_factors_btn.setEnabled(False)
+            self.explore_factor_search.setEnabled(False)
             self.factors_count_label.setText("已选 0 列")
             return
 
@@ -236,6 +243,7 @@ class ExplorePanelMixin:
         self.select_num_factors_btn.setEnabled(True)
         self.select_all_factors_btn.setEnabled(True)
         self.clear_factors_btn.setEnabled(True)
+        self.explore_factor_search.setEnabled(True)
 
         self._updating_explore = True
         try:
@@ -273,6 +281,8 @@ class ExplorePanelMixin:
                 self.explore_factors_list.addItem(item)
                 if p["index"] in prev_factors:
                     item.setSelected(True)
+            if self.explore_factor_search.text():
+                self.explore_factors_list.apply_filter(self.explore_factor_search.text())
 
             self.explore_group_combo.clear()
             self.explore_group_combo.addItem("（不分组）", None)
@@ -338,6 +348,8 @@ class ExplorePanelMixin:
         finally:
             self._updating_explore = False
         self._update_factors_count_label()
+        if self.last_result_kind == "analysis":
+            self._invalidate_analysis_result()
         self.refresh_smart_plan()
 
     def _read_explore_specs(self) -> dict[str, float | None]:
@@ -359,12 +371,16 @@ class ExplorePanelMixin:
     def _on_spec_text_changed(self, *_args):
         if self._updating_explore:
             return
+        if self.last_result_kind == "analysis":
+            self._invalidate_analysis_result()
         self._spec_debounce_timer.start()
 
     def _on_explore_vars_changed(self, *_args):
         if self._updating_explore:
             return
         self._update_factors_count_label()
+        if self.last_result_kind == "analysis":
+            self._invalidate_analysis_result()
         self.refresh_smart_plan()
 
     def apply_intent_plan(self):
@@ -408,6 +424,8 @@ class ExplorePanelMixin:
             self._updating_explore = False
 
         self._update_factors_count_label()
+        if self.last_result_kind == "analysis":
+            self._invalidate_analysis_result()
         self._render_smart_plan(plan)
         self.status_label.setText("已根据意图生成推荐方案，可勾选微调后执行")
         self.status_label.setToolTip("已根据意图生成推荐方案，可勾选微调后执行")
@@ -512,6 +530,7 @@ class ExplorePanelMixin:
         alpha = self._current_alpha()
         target_col = self.explore_target_combo.currentData()
 
+        task_id = self._next_task_id()
         self._set_busy(f"正在执行方案（{len(analyses)} 项分析 · {len(charts)} 张图表）…", cancellable=True)
         log_progress(
             log,
@@ -533,8 +552,8 @@ class ExplorePanelMixin:
             intent_text=self.intent_edit.text().strip(),
             header_row=self.header_row,
         )
-        worker.signals.finished.connect(self.analysis_finished)
-        worker.signals.failed.connect(self.analysis_failed)
-        self._connect_cancellable(worker)
+        worker.signals.finished.connect(lambda res, tid=task_id: self._guarded(tid, self.analysis_finished, res))
+        worker.signals.failed.connect(lambda err, tid=task_id: self._guarded(tid, self.analysis_failed, err))
+        self._connect_cancellable(worker, task_id=task_id)
         self.active_worker = worker
         self.thread_pool.start(worker)

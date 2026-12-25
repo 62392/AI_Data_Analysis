@@ -21,13 +21,22 @@ QLabel#validationHint { color: #8A5A14; background: #FFF8E8; border: 1px solid #
 QLabel#validationHint[validationState="ready"] { color: #176B62; background: #EAF6F3; border-color: #C8E7DE; }
 QFrame#warningBanner { background: #FFF7ED; border: 1px solid #FDBA74; border-radius: 7px; }
 QLabel#warningText { color: #9A3412; font-size: 9pt; font-weight: 600; }
+QFrame#staleBanner { background: #FEFCE8; border: 1px solid #FDE047; border-radius: 7px; }
+QLabel#staleText { color: #854D0E; font-size: 9pt; font-weight: 600; }
+QFrame#sharedOptionsBar { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 7px; }
+QLabel#engineBadge { color: #0F625C; background: #E6F4F1; border: 1px solid #C5E4DE; border-radius: 5px; padding: 2px 7px; font-size: 8.6pt; font-weight: 600; }
 QLabel#appTitle { background: transparent; color: #F8FAFC; font-size: 15.5pt; font-weight: 700; }
 QLabel#appSubtitle { background: transparent; color: #B9C9DB; font-size: 9pt; }
 QLabel#headerStatus { color: #E2EEF9; background: #203852; border: 1px solid #35516C; border-radius: 7px; padding: 6px 11px; font-size: 9pt; }
+QPushButton#headerActionButton { background: #203852; color: #E2EEF9; border: 1px solid #3B5978; border-radius: 7px; padding: 6px 12px; font-size: 9pt; font-weight: 600; }
+QPushButton#headerActionButton:hover { background: #2A4868; border-color: #54799E; }
+QPushButton#headerActionButton:pressed { background: #1B3046; }
 QLabel#muted { color: #64748B; font-size: 9pt; }
 QGroupBox { background: #FFFFFF; border: 1px solid #D8E1EC; border-radius: 10px; margin-top: 10px; padding-top: 10px; font-weight: 700; color: #19344F; }
 QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; }
 QLineEdit, QComboBox, QSpinBox { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px; padding: 3px 8px; min-height: 24px; selection-background-color: #CDEFE8; }
+QLineEdit#searchInput { background: #F8FAFC; border: 1px solid #CBD5E1; border-radius: 6px; padding: 2px 8px; min-height: 24px; font-size: 9pt; }
+QLineEdit#searchInput:focus { background: #FFFFFF; border: 2px solid #2B9B91; }
 QListWidget { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px; padding: 3px; selection-background-color: #CDEFE8; }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QListWidget:focus { border: 2px solid #2B9B91; }
 QComboBox::drop-down { border: 0; width: 22px; }
@@ -36,7 +45,10 @@ QPushButton:hover { background: #DCE6F1; }
 QPushButton:pressed { background: #C8D8E7; padding-top: 7px; padding-bottom: 5px; }
 QPushButton:focus { border: 2px solid #2B9B91; }
 QPushButton:disabled { color: #93A1B0; background: #EDF1F5; }
+QPushButton#sidebarToggleBtn { background: transparent; color: #53697D; border: 1px solid transparent; border-radius: 5px; padding: 2px 6px; min-height: 20px; font-size: 9pt; }
+QPushButton#sidebarToggleBtn:hover { background: #EEF4F9; border-color: #D8E1EC; color: #19344F; }
 QPushButton#stepButton { text-align: left; background: transparent; border: 1px solid transparent; color: #53697D; padding: 8px 9px; }
+QPushButton#stepButton[compact="true"] { text-align: center; padding: 6px 2px; font-weight: 700; }
 QPushButton#stepButton:hover { background: #F1F6FA; border-color: #E1E8EF; }
 QPushButton#stepButton:checked { background: #E9F5F3; border-color: #C7E5E0; color: #0F625C; font-weight: 700; }
 QPushButton#stepButton[stepState="complete"] { color: #0F766E; }
@@ -54,6 +66,7 @@ QPushButton#cancelTaskButton:hover { background: #FEE4E2; border-color: #E8A39C;
 QPushButton#cancelTaskButton:disabled { color: #C9928C; background: #FBF1F0; }
 QPushButton#miniButton { background: #FFFFFF; padding: 3px 9px; min-height: 22px; font-size: 9pt; border-radius: 5px; }
 QPushButton#miniButton:hover { background: #F1F6FA; border-color: #B7C7D8; }
+QPushButton#miniButton:checked { background: #E6F4F1; color: #0F625C; border-color: #9ED5CB; font-weight: 700; }
 QPushButton#miniAccentButton { background: #0F766E; color: #FFFFFF; border: 0; font-weight: 700; padding: 4px 11px; min-height: 22px; font-size: 9pt; border-radius: 5px; }
 QPushButton#miniAccentButton:hover { background: #0B5D57; }
 QTableView { background: #FFFFFF; alternate-background-color: #F7FAFD; border: 1px solid #D8E1EC; border-radius: 6px; gridline-color: #E8EEF4; selection-background-color: #CDEFE8; selection-color: #123B37; font-size: 9pt; }

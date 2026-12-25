@@ -25,19 +25,19 @@ plt.rcParams["axes.grid"] = True
 plt.rcParams["grid.alpha"] = 0.25
 plt.rcParams["grid.linestyle"] = ":"
 
-COLOR_MAIN = "#2f6f9f"
-COLOR_ACCENT = "#c0392b"
-COLOR_FILL = "#a9c8dd"
+COLOR_MAIN = "#0F766E"
+COLOR_ACCENT = "#D9483B"
+COLOR_FILL = "#99D5CF"
 
 _PALETTE = [
-    "#2f6f9f",
-    "#c0392b",
-    "#27ae60",
-    "#e67e22",
-    "#8e44ad",
-    "#16a085",
-    "#d35400",
-    "#2c3e50",
+    "#0F766E",
+    "#1D4E89",
+    "#D9483B",
+    "#D97706",
+    "#6D28D9",
+    "#0284C7",
+    "#15803D",
+    "#334155",
 ]
 
 # 串行化 matplotlib pyplot 全局状态访问，确保多线程后台出图（Qt / MCP）安全无竞争

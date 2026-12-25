@@ -676,6 +676,267 @@ class TestQtWorkbench(unittest.TestCase):
         self.assertTrue(window.run_button.isEnabled())
         window.close()
 
+    def test_main_entrypoint_initializes_logging_and_launches_cleanly(self):
+        import workbench_qt
+
+        before = set(self.app.topLevelWidgets())
+        with patch.object(QApplication, "exec", return_value=0), patch.object(
+            workbench_qt.sys, "exit"
+        ) as mock_exit:
+            workbench_qt.main()
+        mock_exit.assert_called_once_with(0)
+        for widget in set(self.app.topLevelWidgets()) - before:
+            widget.close()
+
+    def test_result_html_zebra_toc_provider_and_chart_viewer_dialog(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QImage
+        from src.ui import ChartViewerDialog, render_analysis_html
+
+        with tempfile.TemporaryDirectory() as tmp:
+            chart_path = Path(tmp) / "hist.png"
+            img = QImage(320, 200, QImage.Format.Format_ARGB32)
+            img.fill(0xFF0F766E)
+            self.assertTrue(img.save(str(chart_path)))
+
+            fake_result = {
+                "method": "正态性检验",
+                "engine": "Python",
+                "input": {"n": 20, "row_filters": []},
+                "duration_sec": 0.08,
+                "metrics": {"均值": 10.1, "标准差": 0.4},
+                "tables": [
+                    {
+                        "title": "分位数明细",
+                        "columns": ["分位", "值"],
+                        "rows": [["Q1", 9.8], ["Q2", 10.1], ["Q3", 10.4]],
+                    }
+                ],
+                "conclusion": "数据近似正态",
+                "interpretation": {"provider": "llm", "model": "deepseek-chat", "llm_text": "过程处于稳定状态"},
+                "charts": [str(chart_path)],
+                "run_dir": tmp,
+            }
+            rendered = render_analysis_html(fake_result, viewport_width=800)
+            self.assertIn('bgcolor="#F8FAFC"', rendered)
+            self.assertIn("#sec-metrics", rendered)
+            self.assertIn("#sec-charts", rendered)
+            self.assertIn("LLM 增强解读（deepseek-chat）", rendered)
+            self.assertIn('href="chart://view/0"', rendered)
+
+            viewer = ChartViewerDialog(chart_path, title="测试图表")
+            viewer.set_zoom(1.5)
+            self.assertIn("150%", viewer.zoom_label.text())
+            viewer.fit_to_window()
+            self.assertIn("适应", viewer.zoom_label.text())
+            self.assertTrue(viewer.copy_to_clipboard())
+            viewer.close()
+
+            window = QtWorkbench()
+            window.analysis_finished(fake_result)
+            with patch.object(window, "open_chart_viewer") as mock_open:
+                window._on_result_anchor_clicked(QUrl("chart://view/0"))
+                mock_open.assert_called_once_with(chart_path)
+            window.close()
+
+    def test_non_destructive_stale_banner_and_shared_alpha_bar(self):
+        window = QtWorkbench()
+        window.df = pd.DataFrame({"X1": [1, 2, 3, 4, 5], "X2": [5, 4, 3, 2, 1], "Y": [2, 4, 6, 8, 10]})
+        window.scope_df = window.df.copy()
+        window.file_path = "demo.xlsx"
+        window.sheet = "Sheet1"
+        window.update_scope_view()
+
+        window.analysis_finished(
+            {
+                "method": "相关性分析",
+                "engine": "Python",
+                "input": {"n": 5, "row_filters": []},
+                "duration_sec": 0.02,
+                "metrics": {"r": 1.0},
+                "tables": [],
+                "conclusion": "完全正相关",
+                "interpretation": {"provider": "rules", "summary": "高度线性相关", "highlights": [], "advice": []},
+                "charts": [],
+                "run_dir": str(Path.cwd()),
+            }
+        )
+        self.assertTrue(window.result_stale_banner.isHidden())
+
+        # 修改公共参数 α 后保留上一轮结果，展示温和过期提示横幅而非清空内容
+        window.alpha_edit.setText("0.01")
+        self.assertIsNotNone(window.last_result)
+        self.assertIn("完全正相关", window.result_view.toPlainText())
+        self.assertFalse(window.result_stale_banner.isHidden())
+        window.close()
+
+    def test_factor_search_sidebar_collapse_expand_and_scoped_escape(self):
+        window = QtWorkbench()
+        window.df = pd.DataFrame(
+            {
+                "温度": [1, 2, 3, 4, 5],
+                "压力": [5, 6, 7, 8, 9],
+                "机台": ["A", "A", "B", "B", "A"],
+                "厚度": [10.1, 10.2, 10.4, 10.5, 10.3],
+            }
+        )
+        window.scope_df = window.df.copy()
+        window.update_scope_view()
+
+        # 因子搜索只隐藏不匹配项，不丢失已选状态
+        window.select_all_factors()
+        before_count = window.factors_count_label.text()
+        window.explore_factor_search.setText("温度")
+        visible_items = [
+            window.explore_factors_list.item(i).text()
+            for i in range(window.explore_factors_list.count())
+            if not window.explore_factors_list.item(i).isHidden()
+        ]
+        self.assertEqual(len(visible_items), 1)
+        self.assertIn("温度", visible_items[0])
+        self.assertEqual(window.factors_count_label.text(), before_count)
+
+        # 侧边栏折叠与恢复
+        self.assertFalse(window.is_sidebar_collapsed)
+        window.toggle_sidebar(True)
+        self.assertTrue(window.is_sidebar_collapsed)
+        self.assertEqual(window._step_buttons[0].text(), "01")
+        self.assertTrue(window.workflow_title.isHidden())
+        window.toggle_sidebar(False)
+        self.assertFalse(window.is_sidebar_collapsed)
+        self.assertIn("选择数据", window._step_buttons[0].text())
+
+        # Esc 快捷键默认禁用，仅在窗口内展开或全屏时激活
+        self.assertFalse(window._fs_exit_shortcut.isEnabled())
+        window.toggle_result_expanded(True)
+        self.assertTrue(window.is_result_expanded)
+        self.assertTrue(window._fs_exit_shortcut.isEnabled())
+        self.assertTrue(window.preview_box.isHidden())
+        window.exit_result_fullscreen()
+        self.assertFalse(window.is_result_expanded)
+        self.assertFalse(window._fs_exit_shortcut.isEnabled())
+        self.assertFalse(window.preview_box.isHidden())
+        window.close()
+
+    def test_preview_tail_mode_summary_locate_and_scope_completer(self):
+        window = QtWorkbench()
+        n_rows = 240
+        df = pd.DataFrame(
+            {
+                "周": [f"W{i}" for i in range(1, n_rows)] + [None],
+                "机台": (["M1", "M2"] * (n_rows // 2)),
+                "温度": [78.0] * (n_rows - 1) + [78.0 * (n_rows - 1)],
+                "流量": [7.0] * (n_rows - 1) + [7.0 * (n_rows - 1)],
+                "速度": [100.0] * (n_rows - 1) + [100.0 * (n_rows - 1)],
+            }
+        )
+        window.df = df
+        window.scope_df = df.copy()
+        window.update_scope_view()
+
+        # 默认预览前 200 行，行号从 1 开始
+        self.assertEqual(window.table_model.rowCount(), 200)
+        self.assertEqual(window.table_model.headerData(0, Qt.Orientation.Vertical), "1")
+        # 检测到末尾第 240 行汇总行，点击定位自动切到后 100 行且偏移行号正确
+        self.assertFalse(window.summary_row_banner.isHidden())
+        window.locate_detected_summary_row()
+        self.assertEqual(window.preview_mode, "tail")
+        self.assertEqual(window.table_model.rowCount(), 100)
+        self.assertEqual(window.table_model.headerData(0, Qt.Orientation.Vertical), "141")
+        self.assertEqual(window.table_model.headerData(99, Qt.Orientation.Vertical), "240")
+        self.assertIsNotNone(
+            window.table_model.data(window.table_model.index(99, 0), Qt.ItemDataRole.BackgroundRole)
+        )
+
+        # ScopeDialog 分类列提供 QCompleter 联想且规则区放入滚动区
+        dlg = ScopeDialog(df, [{"column": 1, "operator": "等于", "value": "M1"}], window)
+        self.assertEqual(dlg.rows[0]["column"].currentData(), 1)
+        self.assertIsNotNone(dlg.rows[0]["value"].completer())
+        self.assertIsNotNone(dlg.rules_scroll)
+        dlg.close()
+        window.close()
+
+    def test_settings_dialog_history_search_delete_qsettings_and_task_guard(self):
+        import json
+        from PySide6.QtCore import QMimeData, QSettings, QUrl
+        from src.ui import HistoryDialog, SettingsDialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ini_path = tmp_path / "prefs.ini"
+            custom_out = tmp_path / "custom_reports"
+            custom_out.mkdir()
+            csv_file = tmp_path / "demo.csv"
+            pd.DataFrame({"X": [1, 2, 3], "Y": [2, 4, 6]}).to_csv(csv_file, index=False)
+
+            # SettingsDialog 写入环境并可读取
+            orig_engine = os.environ.get("WORKBENCH_ENGINE_MODE")
+            orig_llm = os.environ.get("WORKBENCH_LLM_ENABLED")
+            try:
+                settings_dlg = SettingsDialog()
+                pos = settings_dlg.engine_combo.findData("python")
+                settings_dlg.engine_combo.setCurrentIndex(pos)
+                settings_dlg.llm_enabled.setChecked(False)
+                cfg = settings_dlg.apply_to_env()
+                self.assertEqual(cfg["engine_mode"], "python")
+                self.assertEqual(os.environ.get("WORKBENCH_ENGINE_MODE"), "python")
+                settings_dlg.close()
+
+                # QSettings 持久化偏好、最近文件与侧边栏折叠状态
+                s1 = QSettings(str(ini_path), QSettings.Format.IniFormat)
+                w1 = QtWorkbench(settings=s1)
+                w1.set_output_root(custom_out)
+                w1._record_recent_file(csv_file)
+                w1.toggle_sidebar(True)
+                self.assertTrue(w1.recent_files_button.isEnabled())
+                mime = QMimeData()
+                mime.setUrls([QUrl.fromLocalFile(str(csv_file))])
+                self.assertEqual(w1._extract_droppable_file(mime), str(csv_file))
+                w1.close()
+
+                s2 = QSettings(str(ini_path), QSettings.Format.IniFormat)
+                w2 = QtWorkbench(settings=s2)
+                self.assertEqual(w2.output_root, custom_out.resolve())
+                self.assertTrue(w2.is_sidebar_collapsed)
+                self.assertIn(str(csv_file.resolve()), w2._recent_files)
+
+                # 任务世代守卫忽略过期 task_id 回调
+                tid1 = w2._next_task_id()
+                tid2 = w2._next_task_id()
+                called = []
+                w2._guarded(tid1, lambda v: called.append(v), "stale")
+                w2._guarded(tid2, lambda v: called.append(v), "fresh")
+                self.assertEqual(called, ["fresh"])
+                w2.close()
+            finally:
+                if orig_engine is None:
+                    os.environ.pop("WORKBENCH_ENGINE_MODE", None)
+                else:
+                    os.environ["WORKBENCH_ENGINE_MODE"] = orig_engine
+                if orig_llm is None:
+                    os.environ.pop("WORKBENCH_LLM_ENABLED", None)
+                else:
+                    os.environ["WORKBENCH_LLM_ENABLED"] = orig_llm
+
+            # HistoryDialog 搜索过滤与删除记录
+            run1 = tmp_path / "r1"
+            run2 = tmp_path / "r2"
+            run1.mkdir()
+            run2.mkdir()
+            (run1 / "result.json").write_text(json.dumps({"method": "相关性分析"}), encoding="utf-8")
+            (run2 / "result.json").write_text(json.dumps({"method": "过程能力分析"}), encoding="utf-8")
+            runs = [
+                {"run_dir": str(run1), "name": "r1", "method": "相关性分析", "file": "alpha.csv", "conclusion": "强相关"},
+                {"run_dir": str(run2), "name": "r2", "method": "过程能力分析", "file": "beta.csv", "conclusion": "Cpk=1.6"},
+            ]
+            hdlg = HistoryDialog(runs)
+            self.assertEqual(hdlg.filter_items("beta"), 1)
+            self.assertEqual(hdlg._current_run_dir(), str(run2))
+            self.assertTrue(hdlg.delete_selected_run(confirm=False))
+            self.assertFalse(run2.exists())
+            self.assertEqual(hdlg.list_widget.count(), 1)
+            hdlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

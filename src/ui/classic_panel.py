@@ -7,13 +7,11 @@ import math
 import pandas as pd
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QFormLayout,
     QFrame,
     QLabel,
     QLineEdit,
-    QListWidget,
     QListWidgetItem,
     QMessageBox,
     QPushButton,
@@ -25,7 +23,7 @@ from PySide6.QtWidgets import (
 from .. import analysis_core as core
 from .. import doe_analysis
 from ..common import clean_label
-from .widgets import AnalysisWorker, NoWheelComboBox
+from .widgets import AnalysisWorker, CheckableFactorList, NoWheelComboBox
 
 
 class ClassicPanelMixin:
@@ -63,19 +61,11 @@ class ClassicPanelMixin:
         self.params_form.setContentsMargins(0, 0, 0, 0)
         self.params_form.setVerticalSpacing(8)
         form.addRow(self.params_container)
-        self.alpha_edit = QLineEdit("0.05")
-        self.alpha_edit.setMinimumHeight(32)
-        self.alpha_edit.setMaximumWidth(110)
-        self.alpha_edit.textChanged.connect(self._configuration_changed)
-        form.addRow("显著性水平 α", self.alpha_edit)
         classic_layout.addLayout(form)
         self.method_hint = QLabel()
         self.method_hint.setObjectName("muted")
         self.method_hint.setWordWrap(True)
         classic_layout.addWidget(self.method_hint)
-        self.show_minitab = QCheckBox("显示 Minitab 窗口（调试）")
-        self.show_minitab.toggled.connect(self._configuration_changed)
-        classic_layout.addWidget(self.show_minitab)
         classic_layout.addStretch(1)
 
         classic_scroll.setWidget(classic_inner)
@@ -101,16 +91,28 @@ class ClassicPanelMixin:
             self.selector_form.removeRow(0)
         self.column_selectors = []
         self.factor_list = None
+        self.classic_factor_search = None
         self.response_combo = None
         spec = core.get_method(label)
         self.method_hint.setText(
             f"{spec.description}\n引擎：{spec.engine} · 需要 {spec.column_requirement()} 列"
         )
         if spec.n_columns is None:
-            self.factor_list = QListWidget()
-            self.factor_list.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
+            factor_wrap = QWidget()
+            factor_vbox = QVBoxLayout(factor_wrap)
+            factor_vbox.setContentsMargins(0, 0, 0, 0)
+            factor_vbox.setSpacing(5)
+            self.classic_factor_search = QLineEdit()
+            self.classic_factor_search.setObjectName("searchInput")
+            self.classic_factor_search.setClearButtonEnabled(True)
+            self.classic_factor_search.setPlaceholderText("搜索列名过滤因子…")
+            self.factor_list = CheckableFactorList()
             self.factor_list.setMinimumHeight(110)
-            self.factor_list.setMaximumHeight(150)
+            self.factor_list.setMaximumHeight(200)
+            self.classic_factor_search.textChanged.connect(self.factor_list.apply_filter)
+            factor_vbox.addWidget(self.classic_factor_search)
+            factor_vbox.addWidget(self.factor_list)
+
             self.response_combo = NoWheelComboBox()
             self.response_combo.setMinimumHeight(34)
             self.response_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -118,7 +120,7 @@ class ClassicPanelMixin:
             roles = spec.column_roles
             factor_role = roles[0] if len(roles) >= 1 else "因子列（多选）"
             resp_role = roles[1] if len(roles) >= 2 else "响应变量"
-            self.selector_form.addRow(factor_role, self.factor_list)
+            self.selector_form.addRow(factor_role, factor_wrap)
             self.selector_form.addRow(resp_role, self.response_combo)
             self.populate_selectors()
             self.factor_list.itemSelectionChanged.connect(self._configuration_changed)
@@ -252,6 +254,8 @@ class ClassicPanelMixin:
                     self.response_combo.setCurrentIndex(
                         non_id_positions[-1] if non_id_positions else self.response_combo.count() - 1
                     )
+            if self.classic_factor_search is not None and self.classic_factor_search.text():
+                self.factor_list.apply_filter(self.classic_factor_search.text())
         else:
             used_columns: set[int] = set()
             kinds = spec.column_kinds or ("numeric",) * len(self.column_selectors)
@@ -397,6 +401,7 @@ class ClassicPanelMixin:
             return
 
         self.run_button.setEnabled(False)
+        task_id = self._next_task_id()
         self._set_busy("正在分析数据…", cancellable=True)
         worker = AnalysisWorker({
             "file": self.file_path,
@@ -411,9 +416,9 @@ class ClassicPanelMixin:
             "dataframe": self.df,
             "header_row": self.header_row,
         })
-        worker.signals.finished.connect(self.analysis_finished)
-        worker.signals.failed.connect(self.analysis_failed)
-        self._connect_cancellable(worker)
+        worker.signals.finished.connect(lambda res, tid=task_id: self._guarded(tid, self.analysis_finished, res))
+        worker.signals.failed.connect(lambda err, tid=task_id: self._guarded(tid, self.analysis_failed, err))
+        self._connect_cancellable(worker, task_id=task_id)
         self.active_worker = worker
         self.thread_pool.start(worker)
 

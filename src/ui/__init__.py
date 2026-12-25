@@ -3,7 +3,15 @@
 from __future__ import annotations
 
 from .classic_panel import ClassicPanelMixin
-from .dialogs import DesignDialog, ExportDialog, HistoryDialog, ScopeDialog
+from .dialogs import (
+    ChartViewerDialog,
+    DesignDialog,
+    ExportDialog,
+    HistoryDialog,
+    ScopeDialog,
+    SettingsDialog,
+    open_local_path,
+)
 from .explore_panel import ExplorePanelMixin
 from .result_html import render_analysis_html, render_doe_html
 from .result_panel import ResultPanelMixin
@@ -13,6 +21,8 @@ from .widgets import (
     AnalysisWorker,
     CallableWorker,
     CancellableWorker,
+    CheckableFactorList,
+    CheckableItemDelegate,
     DataFramePreviewModel,
     DesignWorker,
     ElidedLabel,
@@ -25,6 +35,9 @@ __all__ = [
     "AnalysisWorker",
     "CallableWorker",
     "CancellableWorker",
+    "ChartViewerDialog",
+    "CheckableFactorList",
+    "CheckableItemDelegate",
     "ClassicPanelMixin",
     "DataFramePreviewModel",
     "DesignDialog",
@@ -38,6 +51,8 @@ __all__ = [
     "ResultPanelMixin",
     "STYLE",
     "ScopeDialog",
+    "SettingsDialog",
+    "open_local_path",
     "render_analysis_html",
     "render_doe_html",
 ]
