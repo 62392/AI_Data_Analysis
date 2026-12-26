@@ -1,15 +1,82 @@
 # AI 数据分析工作台（v2）
 
-Python + Minitab + Excel 的本地数据分析工作台。数据来自 Excel，统计计算由
-**Minitab COM** 或 **Python（pandas/scipy）** 执行，图表由 matplotlib 生成，
+Python + Minitab + Excel 的本地数据分析工作台。数据来自 Excel / CSV，统计计算由
+**Minitab COM** 或 **Python（pandas / scipy / statsmodels）** 执行，图表由 matplotlib 生成，
 每次分析自动生成 **AI 解读与建议**，结果统一落盘为「JSON + Markdown 报告 + 图表」。
 分析和 DOE 设计还可以一键导出 **Word / Excel / PDF** 报告。
 
-> v2 相对 v1 的变化：把原来"一个 600 行的 GUI 里堆所有方法"拆成
-> `mtb_bridge`（只和 Minitab 打交道）+ `methods`（方法注册表）+
-> `analysis_core`（调度）+ `charts/report`（出图与报告）+
-> `interpret`（AI 解读）+ 可选前端。
-> 新增统计方法只需加一个函数和一行注册，**不用改 GUI**。
+桌面界面现已采用 **「量化线场」（Quantized Line Field）** 设计风格，支持纸面线场（Paper Light）与暗夜线场（Night Field）双主题切换、智能探索规划、数据预览与单列体检卡片、多图放大翻页与历史报告回看。
+
+> **项目初衷与随记**
+>
+> 这个项目起初是为了搭建一套便捷、自动化的 Minitab 数据分析脚本，并计划在控制台中附带 AI 解读功能，好让不太熟悉 Minitab 操作的人也能轻松完成数据分析。
+>
+> 但在开发后期逐渐发现，如果执意追求像原版软件那样灵活多变的分析调整，控制台最终也会变得愈发复杂，反而脱离了最初“便捷易用”的本意。即便如此，项目中沉淀的大量 Python 脚本依然能够达到与 Minitab 相当的分析效果；至于其中的诸多弊端与实用性，就留待使用者仁者见仁、智者见智了。
+
+> **开源声明**：本项目采用 [MIT License](LICENSE) 完全开源，仓库已公开，欢迎自由使用、修改与分发。
+
+---
+
+## 启动方式
+
+### 1. `start.bat` 启动（推荐，最省心）
+
+在项目根目录直接双击 **`start.bat`**（或在终端中执行）：
+
+```bat
+start.bat
+```
+
+- 自动检测并使用项目虚拟环境 `.venv\Scripts\python.exe`（若不存在则自动回退系统 `python` / `py`）。
+- 自动设置 UTF-8 编码与无缓冲日志输出，打开独立控制台实时显示运行进度，并在 `logs\workbench.log` 留存日志。
+- 异常退出时会保留窗口并显示退出码，方便排查问题。
+
+### 2. Python 启动方式
+
+确保已在虚拟环境安装依赖：
+
+```powershell
+.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-qt.txt
+```
+
+直接用 Python 运行工作台入口：
+
+```powershell
+# 主入口
+.venv\Scripts\python.exe ai_workbench.py
+
+# 或直接运行 Qt 主模块
+.venv\Scripts\python.exe workbench_qt.py
+
+# 兼容入口
+.venv\Scripts\python.exe ai_workbench_qt.py
+```
+
+如需以纯 Python 模式启动（完全不触发 Minitab COM）：
+
+```powershell
+$env:WORKBENCH_ENGINE_MODE = "python"
+.venv\Scripts\python.exe workbench_qt.py
+```
+
+### 3. 终端启动方式（命令行 / Agent / 自动化）
+
+打开 PowerShell 或 CMD，进入项目目录后即可启动界面或直接通过 `run.py` 执行各类分析任务：
+
+```powershell
+cd C:\AI_Data_Analysis
+
+# 在终端启动桌面界面
+.\.venv\Scripts\python.exe ai_workbench.py
+
+# 查看所有可用统计方法与参数
+.\.venv\Scripts\python.exe run.py --list-methods
+
+# 在终端直接执行分析并输出 JSON / 导出报告
+.\.venv\Scripts\python.exe run.py --file 分析报告.xlsx --sheet 原始数据 --column "序号" --column "C1 数据" --method 相关性分析 --json
+```
+
+> 更多 `run.py` 命令行参数示例见下方「快速开始 → 2. 命令行（Agent / 自动化用）」。
 
 ---
 
@@ -489,7 +556,7 @@ GUI 的方法下拉框、数据列启用逻辑、参数输入框和 CLI 的 `--m
 ## 测试
 
 ```bat
-:: 全部单元测试（146 项，秒级，不需要 Minitab；含 Qt 工作台交互、数据筛选、SPC 判异、MSA、DOE、报告导出、MCP、AI 解读）
+:: 全部单元测试（223 项，秒级，不需要 Minitab；含 Qt 工作台交互、数据筛选、SPC 判异、MSA、DOE、报告导出、MCP、AI 解读与量化线场规范）
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 
 :: 端到端真机检查（会启动 Minitab，约 10–20 秒）
@@ -498,12 +565,15 @@ GUI 的方法下拉框、数据列启用逻辑、参数输入框和 CLI 的 `--m
 :: 重新采集真实输出样本（Minitab 升级后跑一次）
 .venv\Scripts\python.exe tests\capture_fixtures.py
 
-:: 旧 Tk 界面冒烟测试（建窗口、验证列切换与导出入口，然后销毁）
-.venv\Scripts\python.exe workbench.py --smoke
-
-:: Qt 主工作台交互测试也包含在上面的 unittest 套件中
+:: Qt 主工作台交互测试（已包含在上面的 unittest 套件中）
 .venv\Scripts\python.exe -m unittest tests.test_qt_workbench -v
 ```
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 完全开源，可自由使用、学习、修改与再分发。
 
 ---
 
