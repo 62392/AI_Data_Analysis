@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""工作台功能弹窗（Soft UI 柔和界面风）：数据筛选、DOE 设计、报告导出、历史回看、图表放大与偏好设置。"""
+"""工作台功能弹窗（Quantized Line Field 量化线场风格）：数据筛选、DOE 设计、报告导出、历史回看、图表放大与偏好设置。"""
 from __future__ import annotations
 
 import json
@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, QStringListModel, QTimer, Qt, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontMetrics, QLinearGradient, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontMetrics, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -40,7 +40,7 @@ from .. import analysis_core as core
 from ..common import clean_label, fmt_num
 from ..export import _chart_label
 from .animations import SoftDialogEntrance, SoftInputFocusAnimator, is_reduced_motion
-from .icons import SoftUIStyle, vector_icon
+from .icons import SoftUIStyle, quantized_app_icon, vector_icon
 from .theme import build_stylesheet, get_theme_mode, is_dark_theme, set_theme_mode, theme_tokens
 from .widgets import (
     EmptyStateCard,
@@ -73,6 +73,10 @@ def _setup_soft_dialog_card(
     app = QApplication.instance()
     if app is not None and not isinstance(app.style(), SoftUIStyle):
         app.setStyle(SoftUIStyle("Fusion"))
+    app_icon = quantized_app_icon()
+    if app is not None and app.windowIcon().isNull():
+        app.setWindowIcon(app_icon)
+    dialog.setWindowIcon(app_icon)
     outer = QVBoxLayout(dialog)
     outer.setContentsMargins(10, 10, 10, 10)
     outer.setSpacing(0)
@@ -83,7 +87,7 @@ def _setup_soft_dialog_card(
     head, _, title_lbl = build_card_header(title, glyph=glyph, variant=variant, subtitle=subtitle, chip_size=36)
     layout.addLayout(head)
     dialog._card_title_label = title_lbl
-    outer.addWidget(wrap_soft_card(card, pad_left=10, pad_top=8, pad_right=10, pad_bottom=14))
+    outer.addWidget(wrap_soft_card(card, pad_left=4, pad_top=4, pad_right=4, pad_bottom=6))
     dialog._entrance_anim = SoftDialogEntrance(dialog)
     return layout
 
@@ -266,7 +270,7 @@ class ScopeDialog(QDialog):
             self.preview_label.setStyleSheet("")
         except core.AnalysisError as exc:
             self.preview_label.setText(str(exc))
-            self.preview_label.setStyleSheet("color: #be185d; font-weight: 600;")
+            self.preview_label.setStyleSheet("color: #ec353e; font-weight: 600;")
 
     def accept(self):
         try:
@@ -599,9 +603,11 @@ class ChartViewerDialog(QDialog):
         toolbar = QHBoxLayout()
         toolbar.setSpacing(7)
 
+        fg = "#d2d4ce" if is_dark_theme() else "#202220"
+        det = "#267dff"
         self.prev_btn = QPushButton("上一张")
         self.prev_btn.setObjectName("miniButton")
-        self.prev_btn.setIcon(vector_icon("chevron_left", "#475569", active_color="#4338ca", size=13))
+        self.prev_btn.setIcon(vector_icon("chevron_left", fg, active_color=det, size=13))
         self.prev_btn.setIconSize(QSize(13, 13))
         self.prev_btn.setToolTip("切换到上一张图表 (←)")
         self.prev_btn.clicked.connect(self.show_prev_chart)
@@ -611,7 +617,7 @@ class ChartViewerDialog(QDialog):
 
         self.next_btn = QPushButton("下一张")
         self.next_btn.setObjectName("miniButton")
-        self.next_btn.setIcon(vector_icon("chevron_right", "#475569", active_color="#4338ca", size=13))
+        self.next_btn.setIcon(vector_icon("chevron_right", fg, active_color=det, size=13))
         self.next_btn.setIconSize(QSize(13, 13))
         self.next_btn.setToolTip("切换到下一张图表 (→)")
         self.next_btn.clicked.connect(self.show_next_chart)
@@ -625,17 +631,17 @@ class ChartViewerDialog(QDialog):
 
         self.zoom_out_btn = QPushButton("缩小")
         self.zoom_out_btn.setObjectName("miniButton")
-        self.zoom_out_btn.setIcon(vector_icon("zoom_out", "#475569", size=13))
+        self.zoom_out_btn.setIcon(vector_icon("zoom_out", fg, active_color=det, size=13))
         self.zoom_out_btn.setIconSize(QSize(13, 13))
         self.zoom_out_btn.clicked.connect(lambda: self.set_zoom(self._zoom / 1.2))
         self.zoom_in_btn = QPushButton("放大")
         self.zoom_in_btn.setObjectName("miniButton")
-        self.zoom_in_btn.setIcon(vector_icon("zoom_in", "#475569", size=13))
+        self.zoom_in_btn.setIcon(vector_icon("zoom_in", fg, active_color=det, size=13))
         self.zoom_in_btn.setIconSize(QSize(13, 13))
         self.zoom_in_btn.clicked.connect(lambda: self.set_zoom(self._zoom * 1.2))
         self.fit_btn = QPushButton("适应窗口")
         self.fit_btn.setObjectName("miniButton")
-        self.fit_btn.setIcon(vector_icon("maximize", "#475569", size=13))
+        self.fit_btn.setIcon(vector_icon("maximize", fg, active_color=det, size=13))
         self.fit_btn.setIconSize(QSize(13, 13))
         self.fit_btn.clicked.connect(self.fit_to_window)
         self.actual_btn = QPushButton("100%")
@@ -646,12 +652,12 @@ class ChartViewerDialog(QDialog):
 
         self.copy_btn = QPushButton("复制到剪贴板")
         self.copy_btn.setObjectName("miniAccentButton")
-        self.copy_btn.setIcon(vector_icon("copy", "#ffffff", size=13))
+        self.copy_btn.setIcon(vector_icon("copy", "#fafaf8", size=13))
         self.copy_btn.setIconSize(QSize(13, 13))
         self.copy_btn.clicked.connect(self.copy_to_clipboard)
         self.save_btn = QPushButton("另存为 PNG")
         self.save_btn.setObjectName("miniButton")
-        self.save_btn.setIcon(vector_icon("save", "#475569", size=13))
+        self.save_btn.setIcon(vector_icon("save", fg, active_color=det, size=13))
         self.save_btn.setIconSize(QSize(13, 13))
         self.save_btn.clicked.connect(self.save_image_as)
 
@@ -818,8 +824,8 @@ class ChartViewerDialog(QDialog):
             self.status_hint.setText("已将高清图表复制到剪贴板，可直接 Ctrl+V 粘贴。")
             self.copy_btn.setText("✓ 已复制")
             self.copy_btn.setStyleSheet(
-                "background-color: #10b981; color: #ffffff; border: none; "
-                "border-radius: 12px; font-weight: 600; padding: 4px 13px; min-height: 20px; font-size: 8.6pt;"
+                "background-color: #2152e7; color: #fafaf8; border: 1px solid #2152e7; "
+                "border-radius: 999px; font-weight: 600; padding: 4px 13px; min-height: 20px; font-size: 8.6pt;"
             )
             QTimer.singleShot(1400, self._reset_copy_button)
             return True
@@ -923,8 +929,8 @@ class SettingsDialog(QDialog):
         form.addRow("动态效果", self.reduced_motion)
 
         self.theme_combo = NoWheelComboBox()
-        self.theme_combo.addItem("浅色柔和（Soft UI Light）", "light")
-        self.theme_combo.addItem("深色护眼（Soft UI Dark）", "dark")
+        self.theme_combo.addItem("纸面线场（Paper Light）", "light")
+        self.theme_combo.addItem("暗夜线场（Night Field）", "dark")
         t_pos = self.theme_combo.findData(get_theme_mode())
         if t_pos >= 0:
             self.theme_combo.setCurrentIndex(t_pos)
@@ -1010,7 +1016,7 @@ class SettingsDialog(QDialog):
         cfg = self.values()
         if not cfg["llm_base_url"] or not cfg["llm_api_key"]:
             self.test_status_label.setText("请先填写 API Base URL 与 API Key。")
-            self.test_status_label.setStyleSheet("color: #be185d;")
+            self.test_status_label.setStyleSheet("color: #ec353e;")
             return False
         url = f"{cfg['llm_base_url']}/models"
         req = urllib.request.Request(
@@ -1032,15 +1038,15 @@ class SettingsDialog(QDialog):
                 except Exception:  # noqa: BLE001
                     extra = ""
                 self.test_status_label.setText(f"连通成功（HTTP {status}）{extra}")
-                self.test_status_label.setStyleSheet("color: #10b981; font-weight: 600;")
+                self.test_status_label.setStyleSheet("color: #2152e7; font-weight: 600;")
                 return True
         except urllib.error.HTTPError as exc:
             self.test_status_label.setText(f"接口返回 HTTP {exc.code}：{exc.reason}")
-            self.test_status_label.setStyleSheet("color: #be185d;")
+            self.test_status_label.setStyleSheet("color: #ec353e;")
             return False
         except Exception as exc:  # noqa: BLE001
             self.test_status_label.setText(f"连接失败：{exc}")
-            self.test_status_label.setStyleSheet("color: #be185d;")
+            self.test_status_label.setStyleSheet("color: #ec353e;")
             return False
 
 
@@ -1106,34 +1112,29 @@ class _MiniHistogramWidget(QWidget):
             bx = plot.left() + i * step_w + gap / 2.0
             by = plot.bottom() - bh
             brect = QRectF(bx, by, bar_w, bh)
-            grad = QLinearGradient(brect.topLeft(), brect.bottomLeft())
-            grad.setColorAt(0.0, QColor("#818cf8" if dark else "#6366f1"))
-            grad.setColorAt(1.0, QColor("#4f46e5" if dark else "#818cf8"))
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(grad)
-            painter.drawRoundedRect(brect, min(4.0, bar_w / 2.5), min(4.0, bar_w / 2.5))
+            painter.setBrush(QColor("#2152e7"))
+            painter.drawRoundedRect(brect, min(3.0, bar_w / 3.0), min(3.0, bar_w / 3.0))
 
         lo, hi = float(self._edges[0]), float(self._edges[-1])
         span = max(1e-12, hi - lo)
         mean_x = plot.left() + ((self._mean - lo) / span) * plot.width()
         mean_x = max(plot.left() + 2.0, min(plot.right() - 2.0, mean_x))
-        mean_pen = QPen(QColor("#f472b6" if dark else "#ec4899"), 1.6, Qt.PenStyle.DashLine)
+        mean_pen = QPen(QColor("#ec353e"), 1.6, Qt.PenStyle.DashLine)
         painter.setPen(mean_pen)
         painter.drawLine(QPointF(mean_x, plot.top() - 4.0), QPointF(mean_x, plot.bottom()))
 
-        lbl_font = QFont(self.font())
-        lbl_font.setPointSizeF(7.8)
+        lbl_font = QFont("Consolas", 8)
         lbl_font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(lbl_font)
-        painter.setPen(QColor("#f9a8d4" if dark else "#be185d"))
-        mean_txt = f"均值 {_compact_stat(self._mean)}"
+        painter.setPen(QColor("#ec353e"))
+        mean_txt = f"MEAN {_compact_stat(self._mean)}"
         fm = QFontMetrics(lbl_font)
         tw = fm.horizontalAdvance(mean_txt)
         tx = max(plot.left(), min(plot.right() - tw, mean_x - tw / 2.0))
         painter.drawText(QRectF(tx, rect.top() + 3.0, tw + 6.0, 15.0), int(Qt.AlignmentFlag.AlignLeft), mean_txt)
 
-        axis_font = QFont(self.font())
-        axis_font.setPointSizeF(7.8)
+        axis_font = QFont("Consolas", 8)
         painter.setFont(axis_font)
         painter.setPen(QColor(tok["muted"]))
         y_lbl = plot.bottom() + 4.0
@@ -1141,7 +1142,7 @@ class _MiniHistogramWidget(QWidget):
         painter.drawText(
             QRectF(plot.left() + plot.width() * 0.3, y_lbl, plot.width() * 0.4, 18.0),
             int(Qt.AlignmentFlag.AlignCenter),
-            f"中位数 {_compact_stat(self._median)}",
+            f"MED {_compact_stat(self._median)}",
         )
         painter.drawText(
             QRectF(plot.left() + plot.width() * 0.65, y_lbl, plot.width() * 0.35, 18.0),
@@ -1197,17 +1198,19 @@ class _MiniCategoryBarsWidget(QWidget):
                 elided,
             )
 
-            track = QRectF(bar_area_x, y + 5.0, bar_area_w, 11.0)
+            track = QRectF(bar_area_x, y + 6.0, bar_area_w, 9.0)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(tok["hairline_soft"]))
-            painter.drawRoundedRect(track, 5.5, 5.5)
+            painter.drawRoundedRect(track, 4.5, 4.5)
 
             fill_w = max(8.0, (cnt / max_cnt) * bar_area_w)
-            fill_rect = QRectF(bar_area_x, y + 5.0, fill_w, 11.0)
-            painter.setBrush(QColor("#34d399" if dark else "#10b981"))
-            painter.drawRoundedRect(fill_rect, 5.5, 5.5)
+            fill_rect = QRectF(bar_area_x, y + 6.0, fill_w, 9.0)
+            painter.setBrush(QColor("#2152e7"))
+            painter.drawRoundedRect(fill_rect, 4.5, 4.5)
 
             pct = cnt / self._total * 100.0
+            mono_font = QFont("Consolas", 8)
+            painter.setFont(mono_font)
             painter.setPen(QColor(tok["muted"]))
             painter.drawText(
                 QRectF(rect.right() - 12.0 - val_w, y, val_w, row_h - 4.0),
@@ -1398,7 +1401,7 @@ class ColumnProfileDialog(QDialog):
         action_row.addStretch(1)
         self.copy_profile_btn = QPushButton("复制统计摘要")
         self.copy_profile_btn.setObjectName("miniButton")
-        self.copy_profile_btn.setIcon(vector_icon("copy", "#94a3b8" if is_dark_theme() else "#475569", size=13))
+        self.copy_profile_btn.setIcon(vector_icon("copy", "#92968e" if is_dark_theme() else "#202220", active_color="#267dff", size=13))
         self.copy_profile_btn.setIconSize(QSize(13, 13))
         self.copy_profile_btn.clicked.connect(self.copy_summary)
         action_row.addWidget(self.copy_profile_btn)

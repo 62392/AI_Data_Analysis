@@ -718,7 +718,7 @@ class TestQtWorkbench(unittest.TestCase):
                 "run_dir": tmp,
             }
             rendered = render_analysis_html(fake_result, viewport_width=800)
-            self.assertIn('bgcolor="#F8FAFC"', rendered)
+            self.assertIn('bgcolor="#F4F4F0"', rendered)
             self.assertIn("#sec-metrics", rendered)
             self.assertIn("#sec-charts", rendered)
             self.assertIn("LLM 增强解读（deepseek-chat）", rendered)
@@ -972,18 +972,18 @@ class TestQtWorkbench(unittest.TestCase):
             btn._on_press_changed(1.0)
             self.assertFalse(btn.grab().isNull())
 
-            # SoftIconChip 悬停色平滑插值
+            # SoftIconChip 悬停态边框平滑切换至 Detection Blue (#267dff)
             chip = SoftIconChip("✦", variant="indigo", size=36)
             chip._on_hover_t(1.0)
-            self.assertIn("#e0e7ff", chip.styleSheet().lower())
+            self.assertIn("#267dff", chip.styleSheet().lower())
 
-            # SoftInputFocusAnimator 聚焦切换为云白底 + 靛蓝柔光外环
+            # SoftInputFocusAnimator 聚焦切换为 Detection Blue 1.5px 外环
             window = QtWorkbench()
             window.show()
             self.app.processEvents()
             anim = SoftInputFocusAnimator(window.intent_edit)
             anim._apply(1.0)
-            self.assertIn("rgba(99, 102, 241", window.intent_edit.styleSheet())
+            self.assertIn("rgba(38, 125, 255", window.intent_edit.styleSheet())
             anim._apply(0.0)
             self.assertEqual(window.intent_edit.styleSheet(), "")
 
@@ -1225,11 +1225,11 @@ class TestQtWorkbench(unittest.TestCase):
                 self.assertEqual(w1.explore_group_combo.currentData(), 0)
                 cat_dlg.close()
 
-                # 3. 深色模式实时切换、HTML 深色适配与 QSettings 持久化
+                # 3. 暗夜线场（Night Field）实时切换、HTML 深色适配与 QSettings 持久化
                 self.assertFalse(is_dark_theme())
                 self.assertEqual(w1.toggle_theme(), "dark")
                 self.assertTrue(is_dark_theme())
-                self.assertIn("#0f172a", w1.styleSheet().lower())
+                self.assertIn("#111212", w1.styleSheet().lower())
 
                 dark_html = render_analysis_html(
                     {
@@ -1244,7 +1244,7 @@ class TestQtWorkbench(unittest.TestCase):
                         "charts": [],
                     }
                 )
-                self.assertIn("#1e293b", dark_html.lower())
+                self.assertIn("#191b19", dark_html.lower())
                 w1.close()
 
                 # 恢复浅色后再从持久化 QSettings 构造新窗口，应自动恢复为深色主题
@@ -1315,6 +1315,99 @@ class TestQtWorkbench(unittest.TestCase):
 
         bad_warnings = [w for w in caught if w.category.__name__ in {"RuntimeWarning", "SingularMatrixWarning"}]
         self.assertEqual(bad_warnings, [])
+
+    def test_quantized_line_field_design_spec_compliance(self):
+        """验证 StyleKit「量化线场」(quantized-line-field) 完整视觉与动效规范。"""
+        from src.ui import (
+            QUANTIZED_LIGHT_TOKENS,
+            QUANTIZED_LINE_WIDTHS,
+            QuantizedLineFieldWidget,
+            build_stylesheet,
+            get_theme_mode,
+            set_theme_mode,
+        )
+
+        orig_rm = os.environ.get("WORKBENCH_REDUCED_MOTION")
+        orig_theme = get_theme_mode()
+        try:
+            set_theme_mode("light")
+            os.environ["WORKBENCH_REDUCED_MOTION"] = "0"
+
+            # 1. 七色规范令牌完整性与几何圆角约束
+            qss_light = build_stylesheet("light").lower()
+            for token_hex in ("#fafaf8", "#202220", "#eeeeeb", "#2152e7", "#267dff", "#ec353e"):
+                self.assertIn(token_hex, qss_light)
+            self.assertEqual(QUANTIZED_LIGHT_TOKENS["night_field"], "#111212")
+            self.assertIn("border-radius: 17px", qss_light)
+            self.assertIn("border-radius: 12px", qss_light)
+            # Detection Blue (#267dff) 严格仅用于细线/边框，绝不作为背景填充
+            self.assertNotIn("background-color: #267dff", qss_light)
+            self.assertNotIn("background: #267dff", qss_light)
+
+            # 2. QuantizedLineFieldWidget 严格限定四档线宽 {1, 2, 3, 4}，悬停弹簧脉冲与减弱动效规则
+            for surf in ("pale", "blue", "night"):
+                field = QuantizedLineFieldWidget(surface=surf, pattern="wave", columns=14, rows=2)
+                field.resize(260, 64)
+                pix = field.grab()
+                self.assertFalse(pix.isNull())
+                self.assertTrue(field.last_widths_used)
+                self.assertTrue(field.last_widths_used.issubset(set(QUANTIZED_LINE_WIDTHS)))
+                field.trigger_spring_impulse()
+                field._spring_t = 0.08
+                field._tick()
+                self.assertGreater(abs(field.spring_offset), 0.1)
+                field.close()
+
+            # 减弱动效模式下相位与弹簧脉冲严格静止
+            os.environ["WORKBENCH_REDUCED_MOTION"] = "1"
+            static_field = QuantizedLineFieldWidget(surface="blue", pattern="brand", columns=7, rows=2)
+            static_field.resize(40, 40)
+            phase_before = static_field._phase
+            static_field.trigger_spring_impulse()
+            static_field._tick()
+            self.assertEqual(static_field._phase, phase_before)
+            self.assertEqual(static_field.spring_offset, 0.0)
+            static_field.close()
+
+            # 3. 主窗口三场区区分（Studio Nav 蓝场 + 侧栏/预览淡场 + 结果暗夜场）、统一应用图标与底部坐标注脚
+            window = QtWorkbench()
+            self.assertFalse(window.windowIcon().isNull())
+            icon_img = window.windowIcon().pixmap(32, 32).toImage()
+            self.assertEqual(icon_img.pixelColor(4, 16).name().lower(), "#2152e7")
+            dlg = DesignDialog(window)
+            self.assertFalse(dlg.windowIcon().isNull())
+            dlg.close()
+            self.assertEqual(window.brand_field.surface, "blue")
+            self.assertFalse(window.brand_field.drift_enabled)
+            self.assertFalse(window.brand_field.hover_spring)
+            self.assertEqual(window.sidebar_field.surface, "pale")
+            self.assertEqual(window.preview_empty_card.line_field.surface, "pale")
+            self.assertEqual(window.result_empty_card.line_field.surface, "night")
+            # 四个线场均关闭鼠标划过悬停晃动动效，且左上角品牌图标保持完全静态
+            for lf in (
+                window.brand_field,
+                window.sidebar_field,
+                window.preview_empty_card.line_field,
+                window.result_empty_card.line_field,
+            ):
+                self.assertFalse(lf.hover_spring)
+                lf.enterEvent(None)
+                self.assertEqual(lf.spring_offset, 0.0)
+                self.assertFalse(lf._spring_active)
+            brand_phase = window.brand_field._phase
+            window.brand_field._tick()
+            self.assertEqual(window.brand_field._phase, brand_phase)
+            self.assertIn("α=0.05", window.footer_coord_label.text())
+            self.assertIn("PAPER", window.footer_coord_label.text())
+            window.toggle_theme()
+            self.assertIn("NIGHT", window.footer_coord_label.text())
+            window.close()
+        finally:
+            set_theme_mode(orig_theme)
+            if orig_rm is None:
+                os.environ.pop("WORKBENCH_REDUCED_MOTION", None)
+            else:
+                os.environ["WORKBENCH_REDUCED_MOTION"] = orig_rm
 
 
 if __name__ == "__main__":

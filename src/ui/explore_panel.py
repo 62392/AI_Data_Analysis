@@ -50,7 +50,7 @@ class ExplorePanelMixin:
         self.intent_edit.returnPressed.connect(self.apply_intent_plan)
         self.plan_button = QPushButton("智能规划")
         self.plan_button.setObjectName("secondaryButton")
-        self.plan_button.setIcon(vector_icon("wand", "#4338ca", size=13))
+        self.plan_button.setIcon(vector_icon("wand", "#2152e7", active_color="#267dff", size=13))
         self.plan_button.setIconSize(QSize(13, 13))
         self.plan_button.setMinimumHeight(34)
         self.plan_button.setFixedWidth(98)
@@ -141,7 +141,7 @@ class ExplorePanelMixin:
         self.spec_toggle_btn.setObjectName("sectionToggleBtn")
         self.spec_toggle_btn.setCheckable(True)
         self.spec_toggle_btn.setChecked(False)
-        self.spec_toggle_btn.setIcon(vector_icon("chevron_right", "#64748b", active_color="#4338ca", size=13))
+        self.spec_toggle_btn.setIcon(vector_icon("chevron_right", "#686b64", active_color="#267dff", size=13))
         self.spec_toggle_btn.setIconSize(QSize(13, 13))
         self.spec_toggle_btn.setToolTip("展开或收起 LSL / USL / 目标值与子组大小（做过程能力或控制图时填写）")
         self.spec_toggle_btn.toggled.connect(self.set_spec_expanded)
@@ -253,8 +253,8 @@ class ExplorePanelMixin:
         self.spec_toggle_btn.blockSignals(False)
         from .theme import is_dark_theme
 
-        muted = "#94a3b8" if is_dark_theme() else "#64748b"
-        act = "#a5b4fc" if is_dark_theme() else "#4338ca"
+        muted = "#92968e" if is_dark_theme() else "#686b64"
+        act = "#267dff"
         self.spec_toggle_btn.setIcon(
             vector_icon("chevron_down" if state else "chevron_right", muted, active_color=act, size=13)
         )

@@ -29,11 +29,23 @@ from .dialogs import (
     open_local_path,
 )
 from .explore_panel import ExplorePanelMixin
-from .icons import SoftUIStyle, draw_vector_icon, resolve_icon_name, vector_icon, vector_pixmap
+from .icons import (
+    SoftUIStyle,
+    draw_vector_icon,
+    quantized_app_icon,
+    resolve_icon_name,
+    vector_icon,
+    vector_pixmap,
+)
 from .result_html import render_analysis_html, render_doe_html
 from .result_panel import ResultPanelMixin
 from .theme import (
     DARK_UI_TOKENS,
+    FONT_MONO,
+    FONT_SANS,
+    FONT_SERIF,
+    QUANTIZED_DARK_TOKENS,
+    QUANTIZED_LIGHT_TOKENS,
     SOFT_UI_TOKENS,
     STYLE,
     build_stylesheet,
@@ -43,6 +55,7 @@ from .theme import (
     theme_tokens,
 )
 from .widgets import (
+    QUANTIZED_LINE_WIDTHS,
     AnalysisSignals,
     AnalysisWorker,
     CallableWorker,
@@ -58,6 +71,7 @@ from .widgets import (
     HistoryItemDelegate,
     NoWheelComboBox,
     NoWheelSpinBox,
+    QuantizedLineFieldWidget,
     SoftCard,
     SoftCardShell,
     SoftIconChip,
@@ -93,10 +107,17 @@ __all__ = [
     "EmptyStateCard",
     "ExplorePanelMixin",
     "ExportDialog",
+    "FONT_MONO",
+    "FONT_SANS",
+    "FONT_SERIF",
     "HistoryDialog",
     "HistoryItemDelegate",
     "NoWheelComboBox",
     "NoWheelSpinBox",
+    "QUANTIZED_DARK_TOKENS",
+    "QUANTIZED_LIGHT_TOKENS",
+    "QUANTIZED_LINE_WIDTHS",
+    "QuantizedLineFieldWidget",
     "ResultPanelMixin",
     "SOFT_UI_TOKENS",
     "STYLE",
@@ -125,6 +146,7 @@ __all__ = [
     "is_reduced_motion",
     "open_local_path",
     "pulse_status_pill",
+    "quantized_app_icon",
     "render_analysis_html",
     "render_doe_html",
     "resolve_icon_name",

@@ -19,9 +19,9 @@ log = logging.getLogger(__name__)
 
 plt.rcParams["font.sans-serif"] = [FONT_FAMILY, "SimHei", "Arial Unicode MS"]
 plt.rcParams["axes.unicode_minus"] = False
-plt.rcParams["figure.facecolor"] = "#ffffff"
-plt.rcParams["axes.facecolor"] = "#ffffff"
-plt.rcParams["axes.edgecolor"] = "#dbe3ee"
+plt.rcParams["figure.facecolor"] = "#fafaf8"
+plt.rcParams["axes.facecolor"] = "#fafaf8"
+plt.rcParams["axes.edgecolor"] = "#d9dbd5"
 plt.rcParams["axes.linewidth"] = 0.9
 plt.rcParams["axes.spines.top"] = False
 plt.rcParams["axes.spines.right"] = False
@@ -30,36 +30,36 @@ plt.rcParams["axes.titleweight"] = "bold"
 plt.rcParams["axes.titlepad"] = 10
 plt.rcParams["axes.labelsize"] = 9.5
 plt.rcParams["axes.labelpad"] = 6
-plt.rcParams["text.color"] = "#0f172a"
-plt.rcParams["axes.labelcolor"] = "#334155"
-plt.rcParams["xtick.color"] = "#64748b"
-plt.rcParams["ytick.color"] = "#64748b"
+plt.rcParams["text.color"] = "#202220"
+plt.rcParams["axes.labelcolor"] = "#3e413d"
+plt.rcParams["xtick.color"] = "#686b64"
+plt.rcParams["ytick.color"] = "#686b64"
 plt.rcParams["xtick.labelsize"] = 8.8
 plt.rcParams["ytick.labelsize"] = 8.8
 plt.rcParams["axes.grid"] = True
-plt.rcParams["grid.color"] = "#e2e8f0"
-plt.rcParams["grid.alpha"] = 0.65
+plt.rcParams["grid.color"] = "#d9dbd5"
+plt.rcParams["grid.alpha"] = 0.72
 plt.rcParams["grid.linestyle"] = "--"
 plt.rcParams["grid.linewidth"] = 0.7
 plt.rcParams["legend.frameon"] = True
-plt.rcParams["legend.facecolor"] = "#ffffff"
-plt.rcParams["legend.edgecolor"] = "#e2e8f0"
-plt.rcParams["legend.framealpha"] = 0.92
+plt.rcParams["legend.facecolor"] = "#fafaf8"
+plt.rcParams["legend.edgecolor"] = "#d9dbd5"
+plt.rcParams["legend.framealpha"] = 0.94
 plt.rcParams["legend.fontsize"] = 8.6
 
-COLOR_MAIN = "#6366f1"
-COLOR_ACCENT = "#ec4899"
-COLOR_FILL = "#c7d2fe"
+COLOR_MAIN = "#2152e7"
+COLOR_ACCENT = "#ec353e"
+COLOR_FILL = "#d8e2ff"
 
 _PALETTE = [
-    "#6366f1",
-    "#10b981",
-    "#ec4899",
-    "#f59e0b",
-    "#38bdf8",
-    "#8b5cf6",
-    "#14b8a6",
-    "#64748b",
+    "#2152e7",
+    "#202220",
+    "#ec353e",
+    "#267dff",
+    "#686b64",
+    "#484b46",
+    "#111212",
+    "#8e918a",
 ]
 
 # 串行化 matplotlib pyplot 全局状态访问，确保多线程后台出图（Qt / MCP）安全无竞争

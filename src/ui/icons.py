@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import math
 from typing import Callable
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt
@@ -521,6 +522,77 @@ def vector_icon(
     return icon
 
 
+@lru_cache(maxsize=16)
+def _quantized_app_pixmap(size: int) -> QPixmap:
+    """绘制与主界面 Studio Nav 徽标一致的「量化线场」电光蓝 (#2152e7) 离散竖线应用图标。"""
+    px = max(16, int(size))
+    pm = QPixmap(px, px)
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    inset = 0.5 if px <= 24 else 1.0
+    bg_rect = QRectF(inset, inset, px - inset * 2.0, px - inset * 2.0)
+    radius = max(3.5, px * 0.27)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#2152e7"))
+    painter.drawRoundedRect(bg_rect, radius, radius)
+
+    # 离散四档量化竖线（严格对齐像素，保证 16px 标题栏与 64px 任务栏同样锐利）
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    painter.setBrush(QColor("#fafaf8"))
+
+    if px <= 24:
+        # 小尺寸标题栏（16/20/24px）：5 根严格中心对称量化竖线，确保任意像素倍率均留有清晰间隙
+        tiers = (1, 2, 3, 2, 1)
+        pad_x = max(2.0, round(px * 0.17))
+        pad_y = max(3.0, round(px * 0.24))
+        inner_w = px - pad_x * 2.0
+        bar_h = max(4.0, px - pad_y * 2.0)
+        col_step = inner_w / len(tiers)
+        min_gap = 1.0 if px < 22 else 2.0
+        max_w = max(1.0, math.floor(col_step - min_gap))
+        scale = px / 20.0
+        for idx, tier in enumerate(tiers):
+            w = max(1.0, min(max_w, float(round(tier * 0.85 * scale))))
+            cx = pad_x + (idx + 0.5) * col_step
+            x = round(cx - w / 2.0)
+            painter.fillRect(QRectF(x, pad_y, w, bar_h), QColor("#fafaf8"))
+    else:
+        # 标准及高清尺寸（32/48/64/128px）：7 列 × 2 行完整品牌量化线场，保证对称与清晰间隙
+        pattern_rows = (
+            (1, 2, 3, 4, 3, 2, 1),
+            (2, 3, 4, 2, 4, 3, 2),
+        )
+        pad_x = round(px * 0.14)
+        pad_y = round(px * 0.18)
+        inner_w = px - pad_x * 2.0
+        inner_h = px - pad_y * 2.0
+        row_gap = max(2.0, round(px * 0.09))
+        row_h = max(3.0, math.floor((inner_h - row_gap) / 2.0))
+        col_step = inner_w / 7.0
+        min_gap = max(1.0, round(px / 24.0))
+        max_w = max(1.0, math.floor(col_step - min_gap))
+        for r_idx, row_tiers in enumerate(pattern_rows):
+            y = pad_y + r_idx * (row_h + row_gap)
+            for c_idx, tier in enumerate(row_tiers):
+                w = max(1.0, min(max_w, float(round((tier / 4.0) * max_w))))
+                cx = pad_x + (c_idx + 0.5) * col_step
+                x = round(cx - w / 2.0)
+                painter.fillRect(QRectF(x, y, w, row_h), QColor("#fafaf8"))
+
+    painter.end()
+    return pm
+
+
+def quantized_app_icon() -> QIcon:
+    """返回多分辨率「量化线场」窗口/任务栏 QIcon，用于主窗口与全部弹窗标题栏。"""
+    icon = QIcon()
+    for sz in (16, 20, 24, 32, 48, 64, 128):
+        icon.addPixmap(_quantized_app_pixmap(sz))
+    return icon
+
+
 class SoftUIStyle(QProxyStyle):
     """精细化 Qt 原生原语绘制：复选框矢量对勾、下拉框/微调框/菜单按钮细尖角箭头，以及消除虚线焦点框。"""
 
@@ -550,13 +622,11 @@ class SoftUIStyle(QProxyStyle):
             checked = bool(option.state & QStyle.StateFlag.State_On)
             hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
             if checked:
-                fill = QColor("#6366f1") if enabled else QColor("#334155" if dark else "#cbd5e1")
-                if enabled and hovered:
-                    fill = QColor("#818cf8" if dark else "#4f46e5")
-                painter.setPen(Qt.PenStyle.NoPen)
+                fill = QColor("#2152e7") if enabled else QColor("#2d302c" if dark else "#d9dbd5")
+                painter.setPen(QPen(QColor("#267dff"), 1.2) if (enabled and hovered) else Qt.PenStyle.NoPen)
                 painter.setBrush(fill)
-                painter.drawRoundedRect(rect, 5.0, 5.0)
-                pen = QPen(QColor("#ffffff"), 2.0)
+                painter.drawRoundedRect(rect, 4.0, 4.0)
+                pen = QPen(QColor("#fafaf8"), 1.9)
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
                 pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
                 painter.setPen(pen)
@@ -565,20 +635,18 @@ class SoftUIStyle(QProxyStyle):
                 painter.drawLine(QPointF(x + w * 0.44, y + h * 0.72), QPointF(x + w * 0.77, y + h * 0.30))
             else:
                 if dark:
-                    border_col = QColor("#818cf8") if (enabled and hovered) else QColor("#475569")
-                    bg_col = QColor("#242c54") if (enabled and hovered) else QColor("#111a2c")
+                    border_col = QColor("#267dff") if (enabled and hovered) else QColor("#3a3e39")
+                    bg_col = QColor("#111212")
                     if not enabled:
-                        border_col = QColor("#263449")
-                        bg_col = QColor("#162033")
+                        border_col = QColor("#232622")
                 else:
-                    border_col = QColor("#6366f1") if (enabled and hovered) else QColor("#cbd5e1")
-                    bg_col = QColor("#eef2ff") if (enabled and hovered) else QColor("#ffffff")
+                    border_col = QColor("#267dff") if (enabled and hovered) else QColor("#c8cbc3")
+                    bg_col = QColor("#fafaf8")
                     if not enabled:
-                        border_col = QColor("#e2e8f0")
-                        bg_col = QColor("#f8fafc")
-                painter.setPen(QPen(border_col, 1.5))
+                        border_col = QColor("#e5e6e1")
+                painter.setPen(QPen(border_col, 1.35))
                 painter.setBrush(bg_col)
-                painter.drawRoundedRect(rect, 5.0, 5.0)
+                painter.drawRoundedRect(rect, 4.0, 4.0)
             painter.restore()
             return
 
@@ -595,11 +663,11 @@ class SoftUIStyle(QProxyStyle):
             enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
             hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
             if enabled and hovered:
-                col = QColor("#a5b4fc" if dark else "#4f46e5")
+                col = QColor("#267dff")
             elif enabled:
-                col = QColor("#94a3b8" if dark else "#64748b")
+                col = QColor("#92968e" if dark else "#686b64")
             else:
-                col = QColor("#475569" if dark else "#cbd5e1")
+                col = QColor("#4a4e48" if dark else "#c8cbc3")
             r = QRectF(option.rect)
             cx, cy = r.center().x(), r.center().y()
             half_w = min(4.2, max(2.6, r.width() * 0.24))

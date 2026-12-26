@@ -159,6 +159,8 @@ class ResultPanelMixin:
             badges=(".xlsx", ".xlsm", ".csv"),
             action_text="选择数据文件",
             action_callback=self.choose_file,
+            field_surface="pale",
+            field_pattern="data",
         )
         self.preview_stack = QStackedWidget()
         self.preview_stack.addWidget(self.preview_empty_card)
@@ -179,7 +181,7 @@ class ResultPanelMixin:
 
         self.copy_summary_btn = QPushButton("复制")
         self.copy_summary_btn.setObjectName("miniButton")
-        self.copy_summary_btn.setIcon(vector_icon("copy", "#475569", active_color="#4338ca", size=13))
+        self.copy_summary_btn.setIcon(vector_icon("copy", "#202220", active_color="#267dff", size=13))
         self.copy_summary_btn.setIconSize(QSize(13, 13))
         self.copy_summary_btn.setToolTip("一键复制核心指标、结论与 AI 解读摘要到剪贴板")
         self.copy_summary_btn.setEnabled(False)
@@ -188,7 +190,7 @@ class ResultPanelMixin:
 
         self.fs_open_report_btn = QPushButton("打开目录")
         self.fs_open_report_btn.setObjectName("miniButton")
-        self.fs_open_report_btn.setIcon(vector_icon("folder", "#475569", size=13))
+        self.fs_open_report_btn.setIcon(vector_icon("folder", "#202220", active_color="#267dff", size=13))
         self.fs_open_report_btn.setIconSize(QSize(13, 13))
         self.fs_open_report_btn.setVisible(False)
         self.fs_open_report_btn.setEnabled(False)
@@ -197,7 +199,7 @@ class ResultPanelMixin:
 
         self.fs_export_btn = QPushButton("导出报告")
         self.fs_export_btn.setObjectName("miniButton")
-        self.fs_export_btn.setIcon(vector_icon("export", "#475569", size=13))
+        self.fs_export_btn.setIcon(vector_icon("export", "#202220", active_color="#267dff", size=13))
         self.fs_export_btn.setIconSize(QSize(13, 13))
         self.fs_export_btn.setVisible(False)
         self.fs_export_btn.setEnabled(False)
@@ -206,7 +208,7 @@ class ResultPanelMixin:
 
         self.result_expand_btn = QPushButton("展开")
         self.result_expand_btn.setObjectName("miniButton")
-        self.result_expand_btn.setIcon(vector_icon("expand", "#475569", active_color="#4338ca", size=13))
+        self.result_expand_btn.setIcon(vector_icon("expand", "#202220", active_color="#267dff", size=13))
         self.result_expand_btn.setIconSize(QSize(13, 13))
         self.result_expand_btn.setToolTip("在当前窗口内最大化结果区，不切换系统全屏（按 Esc 恢复）")
         self.result_expand_btn.clicked.connect(lambda: self.toggle_result_expanded())
@@ -214,7 +216,7 @@ class ResultPanelMixin:
 
         self.result_fullscreen_btn = QPushButton("全屏查看")
         self.result_fullscreen_btn.setObjectName("miniButton")
-        self.result_fullscreen_btn.setIcon(vector_icon("maximize", "#475569", active_color="#4338ca", size=13))
+        self.result_fullscreen_btn.setIcon(vector_icon("maximize", "#202220", active_color="#267dff", size=13))
         self.result_fullscreen_btn.setIconSize(QSize(13, 13))
         self.result_fullscreen_btn.setToolTip("系统全屏查看「分析结果与解读」与高清图表（快捷键 F11，按 Esc 退出）")
         self.result_fullscreen_btn.clicked.connect(lambda: self.toggle_result_fullscreen())
@@ -261,6 +263,8 @@ class ResultPanelMixin:
             description="在左侧配置目标变量与因子（或输入意图）后运行，即可查看指标、图表与 AI 解读",
             badges=("点击图表可放大复制", "支持 Word / Excel / PDF 导出"),
             subtle=True,
+            field_surface="night",
+            field_pattern="analysis",
         )
         self.result_stack = QStackedWidget()
         self.result_stack.addWidget(self.result_empty_card)
@@ -440,13 +444,16 @@ class ResultPanelMixin:
                 self.table.selectRow(local_row)
 
     def _set_result_chrome_hidden(self, hidden: bool) -> None:
-        for widget in (
+        chrome = [
             self.header_frame,
             self.source_box,
             self.sidebar_frame,
             self.plan_box,
             self.preview_box,
-        ):
+        ]
+        if hasattr(self, "annotation_footer"):
+            chrome.append(self.annotation_footer)
+        for widget in chrome:
             widget.setVisible(not hidden)
         self.page_layout.setContentsMargins(10, 10, 10, 10) if hidden else self.page_layout.setContentsMargins(14, 12, 14, 12)
         self.fs_open_report_btn.setVisible(hidden)
@@ -477,8 +484,8 @@ class ResultPanelMixin:
             self._fs_exit_shortcut.setEnabled(True)
             log_progress(log, "界面", "已展开「分析结果与解读」窗口内视图（按 Esc 恢复）")
         else:
-            fg = "#cbd5e1" if is_dark_theme() else "#475569"
-            act = "#a5b4fc" if is_dark_theme() else "#4338ca"
+            fg = "#d2d4ce" if is_dark_theme() else "#202220"
+            act = "#267dff"
             self._set_result_chrome_hidden(False)
             self.result_expand_btn.setText("展开")
             self.result_expand_btn.setIcon(vector_icon("expand", fg, active_color=act, size=13))
@@ -511,7 +518,7 @@ class ResultPanelMixin:
             else:
                 self.is_result_expanded = False
                 self.result_expand_btn.setText("展开")
-                self.result_expand_btn.setIcon(vector_icon("expand", "#475569", active_color="#4338ca", size=13))
+                self.result_expand_btn.setIcon(vector_icon("expand", "#202220", active_color="#267dff", size=13))
                 self.result_expand_btn.setObjectName("miniButton")
                 self.result_expand_btn.style().unpolish(self.result_expand_btn)
                 self.result_expand_btn.style().polish(self.result_expand_btn)
@@ -520,7 +527,7 @@ class ResultPanelMixin:
             self._set_result_chrome_hidden(True)
             self.result_expand_btn.setVisible(False)
             self.result_fullscreen_btn.setText("退出全屏 (Esc)")
-            self.result_fullscreen_btn.setIcon(vector_icon("close", "#ffffff", size=13))
+            self.result_fullscreen_btn.setIcon(vector_icon("close", "#fafaf8", size=13))
             self.result_fullscreen_btn.setObjectName("miniAccentButton")
             self.result_fullscreen_btn.style().unpolish(self.result_fullscreen_btn)
             self.result_fullscreen_btn.style().polish(self.result_fullscreen_btn)
@@ -529,8 +536,8 @@ class ResultPanelMixin:
             self.showFullScreen()
             log_progress(log, "界面", "已进入「分析结果与解读」全屏模式（按 Esc 或 F11 退出）")
         else:
-            fg = "#cbd5e1" if is_dark_theme() else "#475569"
-            act = "#a5b4fc" if is_dark_theme() else "#4338ca"
+            fg = "#d2d4ce" if is_dark_theme() else "#202220"
+            act = "#267dff"
             self._set_result_chrome_hidden(False)
             self.result_expand_btn.setVisible(True)
             self.result_fullscreen_btn.setText("全屏查看")
@@ -642,18 +649,18 @@ class ResultPanelMixin:
             pulse_status_pill(self.status_label)
         if hasattr(self, "copy_summary_btn"):
             self.copy_summary_btn.setText("已复制")
-            self.copy_summary_btn.setIcon(vector_icon("check", "#ffffff", size=13))
+            self.copy_summary_btn.setIcon(vector_icon("check", "#fafaf8", size=13))
             self.copy_summary_btn.setStyleSheet(
-                "background-color: #10b981; color: #ffffff; border: 1px solid #059669; "
-                "border-radius: 10px; font-weight: 600; padding: 3px 10px; min-height: 19px; font-size: 8.4pt;"
+                "background-color: #2152e7; color: #fafaf8; border: 1px solid #2152e7; "
+                "border-radius: 999px; font-weight: 600; padding: 3px 10px; min-height: 19px; font-size: 8.4pt;"
             )
             QTimer.singleShot(1400, self._reset_copy_summary_button)
         return True
 
     def _reset_copy_summary_button(self) -> None:
         if hasattr(self, "copy_summary_btn"):
-            fg = "#cbd5e1" if is_dark_theme() else "#475569"
-            act = "#a5b4fc" if is_dark_theme() else "#4338ca"
+            fg = "#d2d4ce" if is_dark_theme() else "#202220"
+            act = "#267dff"
             self.copy_summary_btn.setText("复制")
             self.copy_summary_btn.setIcon(vector_icon("copy", fg, active_color=act, size=13))
             self.copy_summary_btn.setStyleSheet("")
@@ -761,7 +768,7 @@ class ResultPanelMixin:
         self._set_idle("分析失败，可修改方案后重试")
         self.status_label.setText("分析失败")
         if self.isVisible():
-            pulse_status_pill(self.status_label, peak_bg="#fdf2f8", peak_fg="#be185d")
+            pulse_status_pill(self.status_label, peak_bg="#fdebec", peak_fg="#ec353e")
         QMessageBox.critical(self, "分析失败", error)
 
     def open_report_dir(self):

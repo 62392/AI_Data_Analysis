@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""分析结果与 DOE 设计的 HTML 视图渲染器 — 支持浅色 / 深色双主题与自适应 KPI 卡片系统。"""
+"""分析结果与 DOE 设计的 HTML 视图渲染器 — 量化线场（Quantized Line Field）纸面 / 暗夜双主题与三档字体层级。"""
 from __future__ import annotations
 
 import html
@@ -9,80 +9,80 @@ from typing import Callable
 from ..common import clean_label, format_metric_value
 from ..export import _chart_label
 from ..interpret import format_interpretation_text
-from .theme import is_dark_theme
+from .theme import FONT_MONO, FONT_SANS, FONT_SERIF, is_dark_theme
 
 
 def _html_palette(dark: bool) -> dict[str, str]:
     if dark:
         return {
-            "text": "#e2e8f0",
-            "title": "#f8fafc",
-            "muted": "#94a3b8",
-            "link": "#a5b4fc",
-            "card_bg": "#1e293b",
-            "surface_bg": "#162033",
-            "border": "#334155",
-            "border_soft": "#263449",
-            "th_bg": "#243249",
-            "th_fg": "#cbd5e1",
-            "zebra": "#182336",
-            "row_even": "#1e293b",
-            "badge_bg": "#242c54",
-            "badge_fg": "#a5b4fc",
-            "mint_bg": "#11322a",
-            "mint_border": "#1f5a4b",
-            "mint_accent": "#34d399",
-            "indigo_bg": "#20284c",
-            "indigo_border": "#3f4b86",
-            "indigo_accent": "#818cf8",
-            "amber_bg": "#332610",
-            "amber_border": "#61481c",
-            "amber_accent": "#fbbf24",
-            "chart_mat": "#ffffff",
+            "text": "#d2d4ce",
+            "title": "#fafaf8",
+            "muted": "#92968e",
+            "link": "#6ea0ff",
+            "card_bg": "#191b19",
+            "surface_bg": "#1f211f",
+            "border": "#2d302c",
+            "border_soft": "#252824",
+            "th_bg": "#1f211f",
+            "th_fg": "#fafaf8",
+            "zebra": "#151715",
+            "row_even": "#191b19",
+            "badge_bg": "#2152e7",
+            "badge_fg": "#fafaf8",
+            "mint_bg": "#1c1e1c",
+            "mint_border": "#3a3e38",
+            "mint_accent": "#fafaf8",
+            "indigo_bg": "#151c33",
+            "indigo_border": "#2a418f",
+            "indigo_accent": "#2152e7",
+            "amber_bg": "#2b1618",
+            "amber_border": "#7a2328",
+            "amber_accent": "#ec353e",
+            "chart_mat": "#fafaf8",
         }
     return {
-        "text": "#1e293b",
-        "title": "#0f172a",
-        "muted": "#64748b",
-        "link": "#4f46e5",
-        "card_bg": "#ffffff",
-        "surface_bg": "#f1f5f9",
-        "border": "#e2e8f0",
-        "border_soft": "#f1f5f9",
-        "th_bg": "#f1f5f9",
-        "th_fg": "#334155",
-        "zebra": "#F8FAFC",
-        "row_even": "#FFFFFF",
-        "badge_bg": "#eef2ff",
-        "badge_fg": "#4338ca",
-        "mint_bg": "#ecfdf5",
-        "mint_border": "#bbf7d0",
-        "mint_accent": "#10b981",
-        "indigo_bg": "#eef2ff",
-        "indigo_border": "#c7d2fe",
-        "indigo_accent": "#6366f1",
-        "amber_bg": "#fffbeb",
-        "amber_border": "#fde68a",
-        "amber_accent": "#f59e0b",
-        "chart_mat": "#ffffff",
+        "text": "#202220",
+        "title": "#202220",
+        "muted": "#686b64",
+        "link": "#2152e7",
+        "card_bg": "#fafaf8",
+        "surface_bg": "#eeeeeb",
+        "border": "#d9dbd5",
+        "border_soft": "#e4e5e0",
+        "th_bg": "#eeeeeb",
+        "th_fg": "#202220",
+        "zebra": "#F4F4F0",
+        "row_even": "#fafaf8",
+        "badge_bg": "#2152e7",
+        "badge_fg": "#fafaf8",
+        "mint_bg": "#eeeeeb",
+        "mint_border": "#d9dbd5",
+        "mint_accent": "#202220",
+        "indigo_bg": "#f3f6ff",
+        "indigo_border": "#cdd9fb",
+        "indigo_accent": "#2152e7",
+        "amber_bg": "#fdebec",
+        "amber_border": "#f4b8bc",
+        "amber_accent": "#ec353e",
+        "chart_mat": "#fafaf8",
     }
 
 
-def _section_heading(title: str, anchor: str, badge: str = "", *, accent: str = "#6366f1", pal: dict[str, str]) -> str:
-    """使用 QTextDocument 稳定支持的表格结构渲染带左侧色条的章节标题与锚点。"""
+def _section_heading(title: str, anchor: str, badge: str = "", *, accent: str = "#2152e7", pal: dict[str, str]) -> str:
+    """使用 QTextDocument 稳定支持的表格结构渲染带左侧 3px 刻度条与编辑部衬线标题的章节头。"""
     badge_html = (
         f'&nbsp;&nbsp;<span style="background-color:{pal["badge_bg"]}; color:{pal["badge_fg"]}; '
-        f'font-size:8.2pt; font-weight:600;">&nbsp;{html.escape(badge)}&nbsp;</span>'
+        f'font-family:{FONT_MONO}; font-size:7.9pt; font-weight:600;">&nbsp;{html.escape(badge)}&nbsp;</span>'
         if badge
         else ""
     )
     return (
         '<table width="100%" cellspacing="0" cellpadding="0" '
-        'style="border:0; margin-top:11px; margin-bottom:6px;">'
+        'style="border:0; margin-top:12px; margin-bottom:6px;">'
         "<tr>"
-        f'<td width="4" bgcolor="{accent}" style="border:0; padding:0;"><a name="{html.escape(anchor)}">&nbsp;</a></td>'
+        f'<td width="3" bgcolor="{accent}" style="border:0; padding:0;"><a name="{html.escape(anchor)}">&nbsp;</a></td>'
         f'<td style="border:0; padding:2px 0 2px 10px; color:{pal["title"]}; '
-        f'font-size:10.6pt; font-weight:700;">{html.escape(title)}{badge_html}</td>'
+        f'font-family:{FONT_SERIF}; font-size:10.8pt; font-weight:400;">{html.escape(title)}{badge_html}</td>'
         "</tr></table>"
     )
 
@@ -163,10 +163,10 @@ def _kpi_strip(metrics_items: list[tuple[str, object]], *, viewport_width: int =
         for name, val_str in chunk:
             label_disp = name if len(name) <= 14 else name[:13] + "…"
             cells.append(
-                f'<td width="{col_pct}%" bgcolor="{pal["card_bg"]}" '
-                f'style="background-color:{pal["card_bg"]}; border:1px solid {pal["border"]}; padding:7px 10px; vertical-align:top;">'
-                f'<div style="color:{pal["muted"]}; font-size:7.9pt; font-weight:600; margin-bottom:2px;">{html.escape(label_disp)}</div>'
-                f'<div style="color:{pal["title"]}; font-size:10.8pt; font-weight:700;">{html.escape(val_str)}</div>'
+                f'<td width="{col_pct}%" bgcolor="{pal["surface_bg"]}" '
+                f'style="background-color:{pal["surface_bg"]}; border:1px solid {pal["border"]}; padding:8px 11px; vertical-align:top;">'
+                f'<div style="color:{pal["muted"]}; font-size:7.8pt; font-weight:500; margin-bottom:3px;">{html.escape(label_disp)}</div>'
+                f'<div style="color:{pal["title"]}; font-family:{FONT_MONO}; font-size:10.8pt; font-weight:600;">{html.escape(val_str)}</div>'
                 "</td>"
             )
         while len(cells) < cols:
@@ -205,17 +205,17 @@ def render_analysis_html(
     body_pt = "10.2pt" if is_fullscreen else "9.3pt"
     style = (
         "<style>"
-        f"body {{ font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif; font-size: {body_pt}; color: {pal['text']}; line-height: 1.62; margin: 4px 6px; }}"
-        f"h2 {{ color: {pal['title']}; font-size: 13pt; font-weight: 700; margin: 0 0 4px 0; }}"
+        f"body {{ font-family: {FONT_SANS}; font-size: {body_pt}; color: {pal['text']}; line-height: 1.62; margin: 4px 6px; }}"
+        f"h2 {{ font-family: {FONT_SERIF}; color: {pal['title']}; font-size: 13.6pt; font-weight: 400; margin: 0 0 5px 0; }}"
         f"a {{ color: {pal['link']}; text-decoration: none; font-weight: 600; }}"
-        f".meta-pill {{ color: {pal['muted']}; font-size: 8.3pt; font-weight: 500; }}"
-        f".engine-pill {{ background-color: {pal['badge_bg']}; color: {pal['badge_fg']}; font-size: 8.3pt; font-weight: 700; }}"
+        f".meta-pill {{ color: {pal['muted']}; font-family: {FONT_MONO}; font-size: 8.1pt; font-weight: 400; }}"
+        f".engine-pill {{ background-color: {pal['badge_bg']}; color: {pal['badge_fg']}; font-family: {FONT_MONO}; font-size: 8.0pt; font-weight: 600; }}"
         f".toc-bar {{ background-color: {pal['surface_bg']}; border: 1px solid {pal['border']}; padding: 5px 10px; margin: 6px 0 8px 0; font-size: 8.4pt; color: {pal['muted']}; }}"
         "table.data { border-collapse: collapse; width: 100%; margin: 5px 0 12px 0; }"
         f"table.data th, table.data td {{ border: 1px solid {pal['border']}; padding: 6px 9px; text-align: left; color: {pal['text']}; }}"
-        f"table.data th {{ background-color: {pal['th_bg']}; color: {pal['th_fg']}; font-weight: 600; font-size: 8.7pt; }}"
-        f".chart-caption {{ color: {pal['title']}; font-weight: 600; margin: 0 0 5px 0; text-align: left; }}"
-        f".chart-hint {{ color: {pal['muted']}; font-size: 8.2pt; font-weight: 400; }}"
+        f"table.data th {{ background-color: {pal['th_bg']}; color: {pal['th_fg']}; font-weight: 600; font-size: 8.6pt; }}"
+        f".chart-caption {{ font-family: {FONT_SERIF}; color: {pal['title']}; font-weight: 400; margin: 0 0 5px 0; text-align: left; }}"
+        f".chart-hint {{ font-family: {FONT_MONO}; color: {pal['muted']}; font-size: 7.9pt; font-weight: 400; }}"
         "</style>"
     )
 
@@ -225,7 +225,7 @@ def render_analysis_html(
         bg = pal["zebra"] if idx % 2 == 1 else pal["row_even"]
         metrics_rows.append(
             f"<tr><th width='32%'>{html.escape(str(name))}</th>"
-            f"<td bgcolor='{bg}' style='background-color:{bg}; font-weight:600; color:{pal['title']};'>"
+            f"<td bgcolor='{bg}' style='background-color:{bg}; font-family:{FONT_MONO}; font-weight:600; color:{pal['title']};'>"
             f"{html.escape(format_metric_value(value))}</td></tr>"
         )
     kpi_html = _kpi_strip(metrics_items, viewport_width=viewport_width, pal=pal)
@@ -281,7 +281,7 @@ def render_analysis_html(
     interpretation = format_interpretation_text(interp_obj)
     interp_badge = _interpretation_provider_label(interp_obj)
 
-    max_img_width = max(360, int(viewport_width) - (72 if is_fullscreen else 56))
+    max_img_width = max(240, int(viewport_width) - (72 if is_fullscreen else 56))
     if not is_fullscreen:
         max_img_width = min(max_img_width, 960)
     charts_html = []
@@ -384,8 +384,8 @@ def render_doe_html(result: dict, *, dark_mode: bool | None = None) -> str:
     pal = _html_palette(dark)
     style = (
         "<style>"
-        f"body {{ font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif; color: {pal['text']}; line-height: 1.65; margin: 4px 6px; }}"
-        f"h2 {{ color: {pal['title']}; font-size: 13.2pt; font-weight: 700; margin: 0 0 8px 0; }}"
+        f"body {{ font-family: {FONT_SANS}; color: {pal['text']}; line-height: 1.65; margin: 4px 6px; }}"
+        f"h2 {{ font-family: {FONT_SERIF}; color: {pal['title']}; font-size: 13.6pt; font-weight: 400; margin: 0 0 8px 0; }}"
         "table.data { border-collapse: collapse; width: 100%; margin: 6px 0 14px 0; }"
         f"table.data th, table.data td {{ border: 1px solid {pal['border']}; padding: 7px 10px; text-align: left; color: {pal['text']}; }}"
         f"table.data th {{ background-color: {pal['th_bg']}; color: {pal['th_fg']}; font-weight: 600; }}"

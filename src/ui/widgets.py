@@ -1,7 +1,15 @@
 # -*- coding: utf-8 -*-
-"""通用桌面 UI 基础控件（Soft UI 卡片、柔光主按钮、高精矢量图标徽章、步骤导航按钮、状态胶囊、空状态与表格模型）。"""
+"""通用桌面 UI 基础控件 — StyleKit「量化线场」(quantized-line-field) 完整组件实现。
+
+包含：
+- QuantizedLineFieldWidget：核心生成式四档竖线画布（严格 1/2/3/4px，三档底色 Pale/Blue/Night，缓慢漂移 + 8px 阻尼弹簧脉冲 + 减弱动效遵守）
+- SoftCard / SoftCardShell（17px 圆角，静态无阴影，悬停 8% 轻阴影）
+- SoftPrimaryButton（电光蓝 #2152e7 全圆角胶囊，无渐变）
+- SoftStepButton（等宽 01–04 坐标徽章）、StatusPillLabel、EmptyStateCard、DropOverlay、CopyableTableView、Delegates 等
+"""
 from __future__ import annotations
 
+import math
 import re
 import threading
 
@@ -18,6 +26,7 @@ from PySide6.QtCore import (
     QRunnable,
     QSize,
     Qt,
+    QTimer,
     QVariantAnimation,
     Signal,
 )
@@ -28,7 +37,6 @@ from PySide6.QtGui import (
     QFont,
     QFontMetrics,
     QKeySequence,
-    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
@@ -56,45 +64,282 @@ from PySide6.QtWidgets import (
 from .. import analysis_core as core
 from ..common import clean_label
 from ..progress import TaskCancelled
-from .animations import DURATION_SMOOTH, DURATION_STANDARD, blend_color, effective_duration
+from .animations import (
+    DURATION_FAST,
+    DURATION_SMOOTH,
+    DURATION_STANDARD,
+    blend_color,
+    effective_duration,
+    is_reduced_motion,
+)
 from .icons import draw_vector_icon, resolve_icon_name, vector_icon
 from .theme import is_dark_theme, theme_tokens
 
 _FACTOR_TAG_RE = re.compile(r"^(?P<head>.+?)[（(](?P<meta>[^）)]+)[）)]$")
 
+# 严格四档量化线宽（px）—— 不允许连续线宽或渐变线
+QUANTIZED_LINE_WIDTHS: tuple[int, int, int, int] = (1, 2, 3, 4)
+
+_FIELD_SURFACES: dict[str, tuple[str, str]] = {
+    "pale": ("#eeeeeb", "#202220"),
+    "blue": ("#2152e7", "#fafaf8"),
+    "night": ("#111212", "#fafaf8"),
+}
+
+
+class QuantizedLineFieldWidget(QWidget):
+    """「量化线场」生成式竖线画布：将程序化标记明暗严格量化为 1/2/3/4px 四档竖线。
+
+    - 三档规范底色：``"pale"`` (#eeeeeb)、``"blue"`` (#2152e7)、``"night"`` (#111212)
+    - 线色自动取底色对比色（浅底用墨色 #202220，深底用纸白 #fafaf8）
+    - 缓慢水平漂移，严格遵守 ``is_reduced_motion()``（减弱动效模式下零漂移）
+    - 鼠标悬停触发 8px 振幅的阻尼弹簧脉冲位移（无大幅位移或旋转）
+    """
+
+    QUANTIZED_WIDTHS = QUANTIZED_LINE_WIDTHS
+
+    def __init__(
+        self,
+        *,
+        surface: str = "pale",
+        pattern: str = "wave",
+        columns: int = 24,
+        rows: int = 6,
+        corner_radius: float = 17.0,
+        drift_enabled: bool = True,
+        hover_spring: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._surface = surface if surface in _FIELD_SURFACES else "pale"
+        self._pattern = pattern
+        self._columns = max(5, int(columns))
+        self._rows = max(1, int(rows))
+        self._corner_radius = float(corner_radius)
+        self._drift_enabled = bool(drift_enabled)
+        self._hover_spring = bool(hover_spring)
+        self._phase: float = 0.0
+        self._spring_t: float = 0.0
+        self._spring_active: bool = False
+        self._spring_offset: float = 0.0
+        self._last_widths_used: set[int] = set()
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._tick)
+
+    @property
+    def surface(self) -> str:
+        return self._surface
+
+    @property
+    def drift_enabled(self) -> bool:
+        return bool(self._drift_enabled)
+
+    @property
+    def hover_spring(self) -> bool:
+        return bool(self._hover_spring)
+
+    @property
+    def last_widths_used(self) -> set[int]:
+        return set(self._last_widths_used)
+
+    @property
+    def spring_offset(self) -> float:
+        return float(self._spring_offset)
+
+    def set_surface(self, surface: str) -> None:
+        if surface in _FIELD_SURFACES and surface != self._surface:
+            self._surface = surface
+            self.update()
+
+    def trigger_spring_impulse(self) -> None:
+        """触发一次 8px 振幅带衰减的阻尼弹簧位移（减少动效模式下静默忽略）。"""
+        if is_reduced_motion():
+            self._spring_offset = 0.0
+            self._spring_active = False
+            return
+        self._spring_t = 0.0
+        self._spring_active = True
+        if self.isVisible() and not self._timer.isActive():
+            self._timer.start()
+
+    def _sync_timer(self) -> None:
+        should_run = self.isVisible() and (not is_reduced_motion()) and (
+            self._drift_enabled or self._spring_active
+        )
+        if should_run:
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            if self._timer.isActive():
+                self._timer.stop()
+            if is_reduced_motion():
+                self._spring_active = False
+                self._spring_offset = 0.0
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        self._sync_timer()
+
+    def hideEvent(self, event):  # noqa: N802
+        super().hideEvent(event)
+        self._timer.stop()
+
+    def enterEvent(self, event):  # noqa: N802
+        super().enterEvent(event)
+        if self._hover_spring:
+            self.trigger_spring_impulse()
+
+    def _tick(self) -> None:
+        if is_reduced_motion():
+            self._spring_active = False
+            self._spring_offset = 0.0
+            self._timer.stop()
+            self.update()
+            return
+        if self._drift_enabled:
+            self._phase = (self._phase + 0.022) % (math.tau * 8.0)
+        if self._spring_active:
+            self._spring_t += 0.033
+            # 阻尼弹簧：A=8px, ζ*ω=5.2, ω_d=15.5 rad/s
+            val = 8.0 * math.exp(-5.2 * self._spring_t) * math.sin(15.5 * self._spring_t)
+            if self._spring_t > 0.85 or abs(val) < 0.06 and self._spring_t > 0.35:
+                self._spring_active = False
+                self._spring_offset = 0.0
+            else:
+                self._spring_offset = val
+        if not self._drift_enabled and not self._spring_active:
+            self._timer.stop()
+        self.update()
+
+    def _sample_brightness(self, u: float, v: float, phase: float) -> float:
+        """采样程序化标记明暗值 b ∈ [0, 1]（后续严格量化到 4 档整数线宽）。"""
+        if self._pattern == "brand":
+            # 菱形标徽 + 倾斜光圈对位
+            dx = abs(u - 0.5) * 2.0
+            dy = abs(v - 0.5) * 2.0
+            diamond = max(0.0, 1.0 - (dx + dy) * 0.85)
+            wave = 0.22 * math.sin(u * math.tau + phase * 0.5)
+            return max(0.0, min(1.0, diamond + 0.18 + wave))
+        if self._pattern == "data":
+            # 钟形统计分布曲线场
+            center = 0.5 + 0.08 * math.sin(phase * 0.4)
+            bell = math.exp(-((u - center) ** 2) / 0.095)
+            vert = 1.0 - abs(v - (1.0 - bell * 0.72)) * 1.35
+            return max(0.0, min(1.0, vert * 0.85 + 0.12))
+        if self._pattern == "analysis":
+            # 同心干涉波纹场（径向采样）
+            r = math.hypot((u - 0.5) * 2.1, (v - 0.5) * 1.8)
+            rings = 0.5 + 0.5 * math.cos(r * 5.2 - phase * 0.7)
+            env = math.exp(-r * 0.55)
+            return max(0.0, min(1.0, rings * env + 0.14))
+        # 默认 wave：双频漂移机械线场
+        w1 = 0.5 + 0.5 * math.sin(u * math.tau * 1.5 + phase * 0.65 + v * 1.4)
+        w2 = 0.5 + 0.5 * math.cos(u * math.tau * 0.75 - phase * 0.4 + v * 2.2)
+        return max(0.0, min(1.0, 0.58 * w1 + 0.42 * w2))
+
+    @classmethod
+    def quantize_width(cls, brightness: float) -> int:
+        """将 [0, 1] 亮度严格量化为 {1, 2, 3, 4} 四档离散整数线宽。"""
+        b = max(0.0, min(1.0, float(brightness)))
+        if b < 0.28:
+            return cls.QUANTIZED_WIDTHS[0]
+        if b < 0.54:
+            return cls.QUANTIZED_WIDTHS[1]
+        if b < 0.78:
+            return cls.QUANTIZED_WIDTHS[2]
+        return cls.QUANTIZED_WIDTHS[3]
+
+    def paintEvent(self, event):  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect())
+        if rect.width() <= 4 or rect.height() <= 4:
+            return
+
+        bg_hex, line_hex = _FIELD_SURFACES.get(self._surface, _FIELD_SURFACES["pale"])
+        clip = QPainterPath()
+        radius = min(self._corner_radius, rect.width() / 2.0, rect.height() / 2.0)
+        clip.addRoundedRect(rect, radius, radius)
+        painter.setClipPath(clip)
+        painter.fillPath(clip, QColor(bg_hex))
+
+        # 若为浅底 pale，保留极细 1px #d9dbd5 边线与纸面区分
+        if self._surface == "pale":
+            painter.setPen(QPen(QColor("#d9dbd5"), 1.0))
+            painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+
+        pad_x = max(6.0, min(16.0, rect.width() * 0.08))
+        pad_y = max(5.0, min(12.0, rect.height() * 0.14))
+        inner = rect.adjusted(pad_x, pad_y, -pad_x, -pad_y)
+        if inner.width() <= 4 or inner.height() <= 4:
+            return
+
+        n_cols = self._columns
+        n_rows = self._rows
+        col_step = inner.width() / max(1, n_cols - 1) if n_cols > 1 else inner.width()
+        row_h = inner.height() / n_rows
+        v_gap = max(2.0, row_h * 0.20) if n_rows > 1 else 0.0
+        line_col = QColor(line_hex)
+        used: set[int] = set()
+
+        for c in range(n_cols):
+            u = c / max(1, n_cols - 1) if n_cols > 1 else 0.5
+            x = inner.left() + c * col_step + self._spring_offset
+            for r in range(n_rows):
+                v = (r + 0.5) / n_rows
+                brightness = self._sample_brightness(u, v, self._phase)
+                w_px = self.quantize_width(brightness)
+                used.add(w_px)
+                y1 = inner.top() + r * row_h + v_gap * 0.5
+                y2 = inner.top() + (r + 1) * row_h - v_gap * 0.5
+                if y2 <= y1:
+                    continue
+                pen = QPen(line_col, float(w_px))
+                pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+                painter.setPen(pen)
+                painter.drawLine(QPointF(x, y1), QPointF(x, y2))
+
+        self._last_widths_used = used
+
 
 def apply_soft_shadow(
     widget: QWidget,
     *,
-    blur: float = 28.0,
+    blur: float = 24.0,
     offset_y: float = 8.0,
     color: QColor | None = None,
 ) -> QGraphicsDropShadowEffect:
-    """为卡片或主按钮挂接柔和彩色投影（Soft UI Elevation）。"""
+    """保留兼容工具函数；量化线场下阴影极轻（<= 8% 墨色透明度）。"""
     effect = QGraphicsDropShadowEffect(widget)
     effect.setBlurRadius(float(blur))
     effect.setOffset(0.0, float(offset_y))
-    effect.setColor(color or QColor(148, 163, 184, 62))
+    effect.setColor(color or QColor(32, 34, 32, 20))
     widget.setGraphicsEffect(effect)
     return effect
 
 
 class SoftIconChip(QLabel):
-    """柔和界面风高精矢量圆形图标块（999px 圆角、柔和底色渐变、抗锯齿几何矢量图标；兼容旧 Unicode 入参）。"""
+    """量化线场图标徽章：1px 极细线框、Pale/Blue/Night/Red 语义色，悬停描边切换检测蓝 #267dff。"""
 
     _PALETTES = {
-        "indigo": (QColor("#eef2ff"), QColor("#e0e7ff"), QColor("#6366f1"), QColor("#c7d2fe")),
-        "mint": (QColor("#ecfdf5"), QColor("#d1fae5"), QColor("#10b981"), QColor("#a7f3d0")),
-        "amber": (QColor("#fffbeb"), QColor("#fef3c7"), QColor("#f59e0b"), QColor("#fde68a")),
-        "blossom": (QColor("#fdf2f8"), QColor("#fce7f3"), QColor("#ec4899"), QColor("#fbcfe8")),
-        "slate": (QColor("#f1f5f9"), QColor("#e2e8f0"), QColor("#64748b"), QColor("#cbd5e1")),
+        "indigo": (QColor("#eeeeeb"), QColor("#eeeeeb"), QColor("#2152e7"), QColor("#d9dbd5")),
+        "mint": (QColor("#eeeeeb"), QColor("#eeeeeb"), QColor("#202220"), QColor("#d9dbd5")),
+        "amber": (QColor("#fafaf8"), QColor("#fafaf8"), QColor("#ec353e"), QColor("#ec353e")),
+        "blossom": (QColor("#fafaf8"), QColor("#fafaf8"), QColor("#ec353e"), QColor("#ec353e")),
+        "slate": (QColor("#eeeeeb"), QColor("#eeeeeb"), QColor("#686b64"), QColor("#d9dbd5")),
+        "blue": (QColor("#2152e7"), QColor("#2152e7"), QColor("#fafaf8"), QColor("#2152e7")),
+        "night": (QColor("#111212"), QColor("#111212"), QColor("#fafaf8"), QColor("#111212")),
     }
     _DARK_PALETTES = {
-        "indigo": (QColor("#242c54"), QColor("#2d3768"), QColor("#a5b4fc"), QColor("#3f4b86")),
-        "mint": (QColor("#11322a"), QColor("#174439"), QColor("#34d399"), QColor("#1f5a4b")),
-        "amber": (QColor("#332610"), QColor("#453315"), QColor("#fbbf24"), QColor("#61481c")),
-        "blossom": (QColor("#3b1b30"), QColor("#4c223d"), QColor("#f472b6"), QColor("#6e2e54")),
-        "slate": (QColor("#243249"), QColor("#2f405c"), QColor("#94a3b8"), QColor("#3b4c68")),
+        "indigo": (QColor("#1b1d1b"), QColor("#1b1d1b"), QColor("#fafaf8"), QColor("#2d302c")),
+        "mint": (QColor("#1b1d1b"), QColor("#1b1d1b"), QColor("#fafaf8"), QColor("#2d302c")),
+        "amber": (QColor("#1e1617"), QColor("#1e1617"), QColor("#ff6b72"), QColor("#ec353e")),
+        "blossom": (QColor("#1e1617"), QColor("#1e1617"), QColor("#ff6b72"), QColor("#ec353e")),
+        "slate": (QColor("#1b1d1b"), QColor("#1b1d1b"), QColor("#92968e"), QColor("#2d302c")),
+        "blue": (QColor("#2152e7"), QColor("#2152e7"), QColor("#fafaf8"), QColor("#2152e7")),
+        "night": (QColor("#111212"), QColor("#111212"), QColor("#fafaf8"), QColor("#2d302c")),
     }
 
     def __init__(self, glyph: str, *, variant: str = "indigo", size: int = 36, font_pt: int = 12, parent=None):
@@ -105,15 +350,12 @@ class SoftIconChip(QLabel):
         self.setFixedSize(size, size)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._icon_name = resolve_icon_name(glyph)
-        self._rest_bg, self._hover_bg, self._fg, self._ring = self._PALETTES.get(
-            variant, self._PALETTES["indigo"]
-        )
         self._radius = size // 2
         self._font_pt = font_pt
         self._hover_t = 0.0
         self._anim = QVariantAnimation(self)
-        self._anim.setDuration(DURATION_STANDARD)
-        self._anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._anim.setDuration(DURATION_FAST)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._on_hover_t)
         self._apply_style(0.0)
 
@@ -127,15 +369,16 @@ class SoftIconChip(QLabel):
         self.update()
 
     def _apply_style(self, t: float) -> None:
-        rest_bg, hover_bg, fg, _ring = self._active_palette()
-        bg = blend_color(rest_bg, hover_bg, t)
+        rest_bg, _hover_bg, fg, ring_base = self._active_palette()
+        border_col = blend_color(ring_base, QColor("#267dff"), t)
         self.setStyleSheet(
-            f"background-color: {bg.name()}; color: {fg.name()}; "
-            f"border: none; border-radius: {self._radius}px; font-size: {self._font_pt}pt; font-weight: 700;"
+            f"background-color: {rest_bg.name()}; color: {fg.name()}; "
+            f"border: 1px solid {border_col.name()}; border-radius: {self._radius}px; "
+            f"font-size: {self._font_pt}pt; font-weight: 500;"
         )
 
     def _animate_to(self, target: float) -> None:
-        dur = effective_duration(DURATION_STANDARD)
+        dur = effective_duration(DURATION_FAST)
         self._anim.stop()
         if dur <= 0:
             self._on_hover_t(target)
@@ -156,19 +399,14 @@ class SoftIconChip(QLabel):
     def paintEvent(self, event):  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        rect = QRectF(self.rect()).adjusted(0.6, 0.6, -0.6, -0.6)
-        rest_bg, hover_bg, fg, ring_base = self._active_palette()
-        bg = blend_color(rest_bg, hover_bg, self._hover_t)
-        grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        grad.setColorAt(0.0, bg.lighter(108 if is_dark_theme() else 103))
-        grad.setColorAt(1.0, bg)
-        ring = QColor(ring_base)
-        ring.setAlpha(int(round(135 + 80 * self._hover_t)))
-        painter.setPen(QPen(ring, 1.0))
-        painter.setBrush(grad)
+        rect = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+        rest_bg, _hover_bg, fg, ring_base = self._active_palette()
+        border_col = blend_color(ring_base, QColor("#267dff"), self._hover_t)
+        painter.setPen(QPen(border_col, 1.15))
+        painter.setBrush(rest_bg)
         painter.drawEllipse(rect)
 
-        icon_side = rect.width() * 0.54
+        icon_side = rect.width() * 0.52
         icon_rect = QRectF(
             rect.center().x() - icon_side / 2.0,
             rect.center().y() - icon_side / 2.0,
@@ -179,7 +417,7 @@ class SoftIconChip(QLabel):
 
 
 class SoftCard(QFrame):
-    """柔和界面风功能卡片（云白填充、22px 大圆角、极细瓷感描边；外层 SoftCardShell 绘制多层柔和环境投影）。"""
+    """量化线场 17px 圆角主卡片（静态零阴影，1px #d9dbd5 描边，悬停可触发 8% 轻阴影）。"""
 
     def __init__(self, *, hover_glow: bool = True, parent=None):
         super().__init__(parent)
@@ -199,17 +437,17 @@ class SoftCard(QFrame):
 
 
 class SoftCardShell(QWidget):
-    """为 SoftCard 渲染多层平滑柔和投影（不依赖容器级 QGraphicsDropShadowEffect，确保嵌套滚动区零裁剪伪影）。"""
+    """量化线场卡片壳层：静态严格无阴影（Elevation: none），仅在 hover 时呈现规范的 8% 墨色轻阴影。"""
 
     def __init__(
         self,
         card: QFrame,
         *,
-        pad_left: int = 8,
-        pad_top: int = 6,
-        pad_right: int = 8,
-        pad_bottom: int = 12,
-        radius: int = 22,
+        pad_left: int = 4,
+        pad_top: int = 4,
+        pad_right: int = 4,
+        pad_bottom: int = 6,
+        radius: int = 17,
         parent=None,
     ):
         super().__init__(parent)
@@ -220,8 +458,8 @@ class SoftCardShell(QWidget):
         if isinstance(card, SoftCard):
             card._shell = self
         self._anim = QVariantAnimation(self)
-        self._anim.setDuration(360)
-        self._anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._anim.setDuration(DURATION_STANDARD)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._on_anim_value)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(pad_left, pad_top, pad_right, pad_bottom)
@@ -229,7 +467,7 @@ class SoftCardShell(QWidget):
         layout.addWidget(card)
 
     def set_hovered(self, hovered: bool) -> None:
-        dur = effective_duration(DURATION_SMOOTH)
+        dur = effective_duration(DURATION_STANDARD)
         target = 1.0 if hovered else 0.0
         self._anim.stop()
         if dur <= 0:
@@ -246,6 +484,8 @@ class SoftCardShell(QWidget):
 
     def paintEvent(self, event):  # noqa: N802
         super().paintEvent(event)
+        if self._hover_t <= 0.01:
+            return
         rect = self._card.geometry()
         if not rect.isValid():
             return
@@ -253,49 +493,33 @@ class SoftCardShell(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(Qt.PenStyle.NoPen)
 
+        # 仅 hover 态渲染规范的 0 12px 32px rgba(32, 34, 32, 0.08) 轻阴影
         t = self._hover_t
-        if is_dark_theme():
-            r, g, b = 2, 6, 23
-            layers = (
-                (1, 2, 22),
-                (3, 5, 16),
-                (6, 8, 12),
-                (9, 11, 8),
-                (12, 14, 5),
-            )
-        else:
-            r = int(round(15 + (99 - 15) * t))
-            g = int(round(23 + (102 - 23) * t))
-            b = int(round(42 + (241 - 42) * t))
-            layers = (
-                (1, 2, 7),
-                (3, 5, 6),
-                (6, 8, 5),
-                (9, 11, 3),
-                (12, 14, 2),
-            )
-        for spread, y_off, base_alpha in layers:
-            alpha = int(round(base_alpha * (1.0 + 0.30 * t)))
-            painter.setBrush(QColor(r, g, b, min(255, alpha)))
+        for spread, y_off, base_alpha in ((1, 3, 7), (3, 6, 6), (6, 9, 4), (9, 12, 3)):
+            alpha = int(round(base_alpha * t))
+            if alpha <= 0:
+                continue
+            painter.setBrush(QColor(32, 34, 32, alpha))
             srect = rect.adjusted(-spread, y_off - spread // 2, spread, y_off + spread)
-            painter.drawRoundedRect(srect, self._radius + spread * 0.45, self._radius + spread * 0.45)
+            painter.drawRoundedRect(srect, self._radius + spread * 0.35, self._radius + spread * 0.35)
 
 
 def wrap_soft_card(
     card: QFrame,
     *,
-    pad_left: int = 8,
-    pad_top: int = 6,
-    pad_right: int = 8,
-    pad_bottom: int = 12,
+    pad_left: int = 4,
+    pad_top: int = 4,
+    pad_right: int = 4,
+    pad_bottom: int = 6,
 ) -> SoftCardShell:
-    """用 SoftCardShell 包裹卡片以绘制无裁剪伪影的 Soft UI 彩色柔光阴影。"""
+    """用 17px 圆角 SoftCardShell 包裹卡片（静态无投影，悬停 8% 轻阴影）。"""
     return SoftCardShell(
         card,
         pad_left=pad_left,
         pad_top=pad_top,
         pad_right=pad_right,
         pad_bottom=pad_bottom,
+        radius=17,
     )
 
 
@@ -305,9 +529,9 @@ def build_card_header(
     glyph: str,
     variant: str = "indigo",
     subtitle: str | None = None,
-    chip_size: int = 34,
+    chip_size: int = 32,
 ) -> tuple[QHBoxLayout, SoftIconChip, QLabel]:
-    """构建柔和卡片标准头部：高精矢量图标徽章 + 700 字重标题（可选副标题）。"""
+    """构建量化线场标准卡片头：1px 极细图标徽章 + 衬线标题（可选无衬线副标题）。"""
     row = QHBoxLayout()
     row.setContentsMargins(0, 0, 0, 2)
     row.setSpacing(10)
@@ -330,58 +554,41 @@ def build_card_header(
 
 
 class SoftPrimaryButton(QPushButton):
-    """柔和界面风主行动按钮（靛蓝渐变填充、14px 圆角、彩色柔光投影 + 300ms 上浮与按压缩放物理动效）。"""
+    """量化线场主行动按钮：电光蓝 #2152e7 实心全圆角胶囊（无渐变、无重阴影，聚焦显示 2px 检测蓝外环）。"""
 
-    _C_REST = QColor("#6366f1")
-    _C_REST_END = QColor("#4f46e5")
-    _C_HOVER = QColor("#4f46e5")
-    _C_PRESS = QColor("#4338ca")
-    _C_DISABLED = QColor("#cbd5e1")
+    _C_REST = QColor("#2152e7")
+    _C_HOVER = QColor("#1b45c7")
+    _C_PRESS = QColor("#1638a3")
+    _C_DISABLED_LIGHT = QColor("#d9dbd5")
+    _C_DISABLED_DARK = QColor("#2d302c")
 
     def __init__(self, text: str = "", *, icon_name: str | None = None, parent=None):
         super().__init__(text, parent)
         self.setObjectName("primaryButton")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._icon_name = icon_name
-        self._shadow = apply_soft_shadow(self, blur=24.0, offset_y=8.0, color=QColor(99, 102, 241, 66))
         self._hover_t = 0.0
         self._press_t = 0.0
         self._hover_anim = QVariantAnimation(self)
-        self._hover_anim.setDuration(DURATION_STANDARD)
-        self._hover_anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._hover_anim.setDuration(DURATION_FAST)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._hover_anim.valueChanged.connect(self._on_hover_changed)
 
         self._press_anim = QVariantAnimation(self)
-        self._press_anim.setDuration(120)
+        self._press_anim.setDuration(100)
         self._press_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._press_anim.valueChanged.connect(self._on_press_changed)
 
-    def _sync_shadow(self) -> None:
-        if not self.isEnabled():
-            self._shadow.setBlurRadius(8.0)
-            self._shadow.setOffset(0.0, 2.0)
-            self._shadow.setColor(QColor(148, 163, 184, 24))
-            return
-        ht, pt = self._hover_t, self._press_t
-        blur = (22.0 + 12.0 * ht) * (1.0 - 0.60 * pt) + 8.0 * pt
-        y_off = (7.0 + 4.0 * ht) * (1.0 - 0.75 * pt) + 2.0 * pt
-        alpha = int(round((64.0 + 30.0 * ht) * (1.0 - 0.30 * pt)))
-        self._shadow.setBlurRadius(blur)
-        self._shadow.setOffset(0.0, y_off)
-        self._shadow.setColor(QColor(99, 102, 241, alpha))
-
     def _on_hover_changed(self, value: float) -> None:
         self._hover_t = max(0.0, min(1.0, float(value)))
-        self._sync_shadow()
         self.update()
 
     def _on_press_changed(self, value: float) -> None:
         self._press_t = max(0.0, min(1.0, float(value)))
-        self._sync_shadow()
         self.update()
 
     def _animate_hover(self, target: float) -> None:
-        dur = effective_duration(DURATION_STANDARD)
+        dur = effective_duration(DURATION_FAST)
         self._hover_anim.stop()
         if dur <= 0:
             self._on_hover_changed(target)
@@ -392,7 +599,7 @@ class SoftPrimaryButton(QPushButton):
         self._hover_anim.start()
 
     def _animate_press(self, target: float) -> None:
-        dur = effective_duration(120)
+        dur = effective_duration(100)
         self._press_anim.stop()
         if dur <= 0:
             self._on_press_changed(target)
@@ -407,7 +614,6 @@ class SoftPrimaryButton(QPushButton):
         if not enabled:
             self._hover_t = 0.0
             self._press_t = 0.0
-        self._sync_shadow()
         self.update()
 
     def enterEvent(self, event):  # noqa: N802
@@ -439,53 +645,35 @@ class SoftPrimaryButton(QPushButton):
         if full.width() <= 4 or full.height() <= 4:
             return
 
-        lift_y = -2.0 * self._hover_t * (1.0 - self._press_t)
-        press_inset_x = full.width() * 0.015 * self._press_t
-        press_inset_y = full.height() * 0.03 * self._press_t
-        rect = full.adjusted(
-            1.0 + press_inset_x,
-            2.0 + lift_y + press_inset_y,
-            -1.0 - press_inset_x,
-            -2.0 + lift_y - press_inset_y,
-        )
-        radius = min(14.0, rect.height() / 2.0)
+        inset = 2.0 + 1.0 * self._press_t
+        rect = full.adjusted(inset, inset, -inset, -inset)
+        radius = rect.height() / 2.0
+
+        # 键盘焦点 1.5px 检测蓝外环（offset 2px）
+        if self.hasFocus() and self.isEnabled():
+            painter.setPen(QPen(QColor("#267dff"), 1.6))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            outer_r = full.adjusted(0.8, 0.8, -0.8, -0.8)
+            painter.drawRoundedRect(outer_r, outer_r.height() / 2.0, outer_r.height() / 2.0)
 
         path = QPainterPath()
         path.addRoundedRect(rect, radius, radius)
 
         if not self.isEnabled():
-            painter.fillPath(path, QColor("#334155") if is_dark_theme() else self._C_DISABLED)
+            fill = self._C_DISABLED_DARK if is_dark_theme() else self._C_DISABLED_LIGHT
+            fg = QColor("#62665f" if is_dark_theme() else "#686b64")
         else:
-            c_top = blend_color(self._C_REST, self._C_HOVER, self._hover_t)
-            c_top = blend_color(c_top, self._C_PRESS, self._press_t)
-            c_bot = blend_color(self._C_REST_END, self._C_PRESS, max(self._hover_t * 0.5, self._press_t))
-            grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-            grad.setColorAt(0.0, c_top)
-            grad.setColorAt(1.0, c_bot)
-            painter.fillPath(path, grad)
-            # 顶部 1px 精致柔白高光线
-            painter.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
-            painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+            fill = blend_color(self._C_REST, self._C_HOVER, self._hover_t)
+            fill = blend_color(fill, self._C_PRESS, self._press_t)
+            fg = QColor("#fafaf8")
 
-        if self.isEnabled() and self._press_t > 0.02:
-            painter.save()
-            painter.setClipPath(path)
-            inset_grad = QLinearGradient(
-                rect.topLeft(), rect.topLeft() + (rect.bottomLeft() - rect.topLeft()) * 0.35
-            )
-            inset_grad.setColorAt(0.0, QColor(30, 27, 75, int(round(72 * self._press_t))))
-            inset_grad.setColorAt(1.0, QColor(30, 27, 75, 0))
-            painter.fillRect(rect, inset_grad)
-            painter.restore()
-
-        if self.hasFocus() and self.isEnabled():
-            painter.setPen(QPen(QColor(255, 255, 255, 175), 1.6))
-            painter.drawRoundedRect(
-                rect.adjusted(2.0, 2.0, -2.0, -2.0), max(2.0, radius - 2.0), max(2.0, radius - 2.0)
-            )
+        painter.fillPath(path, fill)
+        if self.isEnabled() and self._hover_t > 0.05:
+            painter.setPen(QPen(QColor(38, 125, 255, int(round(200 * self._hover_t))), 1.2))
+            painter.drawRoundedRect(rect, radius, radius)
 
         font = self.font()
-        font.setWeight(QFont.Weight.DemiBold)
+        font.setWeight(QFont.Weight.Medium)
         painter.setFont(font)
         text = self.text()
         fm = QFontMetrics(font)
@@ -494,22 +682,22 @@ class SoftPrimaryButton(QPushButton):
         text_w = fm.horizontalAdvance(elided_text)
 
         if self._icon_name:
-            icon_sz = 15.0
+            icon_sz = 14.0
             gap = 7.0
             total_w = icon_sz + gap + text_w
             start_x = rect.center().x() - total_w / 2.0
             icon_rect = QRectF(start_x, rect.center().y() - icon_sz / 2.0, icon_sz, icon_sz)
-            draw_vector_icon(painter, self._icon_name, icon_rect, QColor("#ffffff"))
+            draw_vector_icon(painter, self._icon_name, icon_rect, fg)
             text_rect = QRectF(start_x + icon_sz + gap, rect.top(), text_w + 4.0, rect.height())
-            painter.setPen(QColor("#ffffff"))
+            painter.setPen(fg)
             painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), elided_text)
         else:
-            painter.setPen(QColor("#ffffff"))
+            painter.setPen(fg)
             painter.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), elided_text)
 
 
 class SoftStepButton(QPushButton):
-    """左侧工作流精致步骤按钮：自绘圆形序号/完成对勾徽章与激活浮起卡片，完全兼容 text()/stepState/compact 语义。"""
+    """左侧工作流量化步骤按钮：等宽 01–04 坐标徽章、电光蓝激活态、墨色完成态与检测蓝悬停边线。"""
 
     def __init__(self, number: str, label: str, parent=None):
         super().__init__(f"{number}  {label}", parent)
@@ -542,77 +730,74 @@ class SoftStepButton(QPushButton):
         checked = self.isChecked()
         enabled = self.isEnabled()
         dark = is_dark_theme()
+        tok = theme_tokens()
 
-        # 背景胶囊
         if checked:
-            painter.setPen(QPen(QColor("#3b4c68" if dark else "#dbe3ee"), 1.0))
-            painter.setBrush(QColor("#1e293b" if dark else "#ffffff"))
-            painter.drawRoundedRect(rect, 13.0, 13.0)
+            painter.setPen(QPen(QColor("#2152e7"), 1.2))
+            painter.setBrush(QColor(tok["surface_subtle"]))
+            painter.drawRoundedRect(rect, 12.0, 12.0)
         elif self._hovered and enabled:
-            painter.setPen(QPen(QColor("#334155" if dark else "#e2e8f0"), 1.0))
-            painter.setBrush(QColor(30, 41, 59, 210) if dark else QColor(255, 255, 255, 195))
-            painter.drawRoundedRect(rect, 13.0, 13.0)
+            painter.setPen(QPen(QColor("#267dff"), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(rect, 12.0, 12.0)
 
-        # 圆形步骤序号 / 对勾徽章
         badge_sz = 26.0 if compact else 22.0
-        if compact:
-            bx = rect.center().x() - badge_sz / 2.0
-        else:
-            bx = rect.left() + 9.0
+        bx = rect.center().x() - badge_sz / 2.0 if compact else rect.left() + 9.0
         by = rect.center().y() - badge_sz / 2.0
         badge_rect = QRectF(bx, by, badge_sz, badge_sz)
 
         if checked:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#6366f1"))
+            painter.setBrush(QColor("#2152e7"))
             painter.drawEllipse(badge_rect)
-            badge_fg = QColor("#ffffff")
+            badge_fg = QColor("#fafaf8")
             draw_check = False
         elif state == "complete":
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#10b981"))
+            painter.setBrush(QColor("#fafaf8" if dark else "#202220"))
             painter.drawEllipse(badge_rect)
-            badge_fg = QColor("#ffffff")
+            badge_fg = QColor("#111212" if dark else "#fafaf8")
             draw_check = True
         else:
-            painter.setPen(QPen(QColor("#475569" if dark else "#cbd5e1"), 1.2))
-            if dark:
-                painter.setBrush(QColor("#243249") if self._hovered else QColor("#162033"))
-                badge_fg = QColor("#cbd5e1") if enabled else QColor("#64748b")
-            else:
-                painter.setBrush(QColor("#ffffff") if self._hovered else QColor("#f8fafc"))
-                badge_fg = QColor("#64748b") if enabled else QColor("#94a3b8")
+            painter.setPen(QPen(QColor(tok["rule"]), 1.1))
+            painter.setBrush(QColor(tok["cloud"]))
             painter.drawEllipse(badge_rect)
+            badge_fg = QColor(tok["muted"] if enabled else tok["muted_soft"])
             draw_check = False
 
         if draw_check:
             icon_rect = badge_rect.adjusted(4.5, 4.5, -4.5, -4.5)
             draw_vector_icon(painter, "check", icon_rect, badge_fg)
         else:
-            num_font = QFont(self.font())
-            num_font.setPointSizeF(7.8 if not compact else 8.2)
-            num_font.setWeight(QFont.Weight.Bold)
+            num_font = QFont("Consolas", 8)
+            num_font.setPointSizeF(7.8 if not compact else 8.1)
+            num_font.setWeight(QFont.Weight.DemiBold)
             painter.setFont(num_font)
             painter.setPen(badge_fg)
             painter.drawText(badge_rect, int(Qt.AlignmentFlag.AlignCenter), self._step_number)
 
         if not compact:
             label_font = QFont(self.font())
-            label_font.setPointSizeF(9.1)
-            label_font.setWeight(QFont.Weight.DemiBold if (checked or state == "complete") else QFont.Weight.Medium)
+            label_font.setPointSizeF(8.9)
+            label_font.setWeight(QFont.Weight.DemiBold if checked else QFont.Weight.Medium)
             painter.setFont(label_font)
             if not enabled:
-                text_col = QColor("#64748b" if dark else "#94a3b8")
+                text_col = QColor(tok["muted_soft"])
             elif checked:
-                text_col = QColor("#c7d2fe" if dark else "#3730a3")
+                text_col = QColor("#fafaf8" if dark else "#2152e7")
             elif state == "complete":
-                text_col = QColor("#6ee7b7" if dark else "#065f46")
+                text_col = QColor(tok["text"])
             elif self._hovered:
-                text_col = QColor("#f1f5f9" if dark else "#0f172a")
+                text_col = QColor(tok["text"])
             else:
-                text_col = QColor("#94a3b8" if dark else "#64748b")
+                text_col = QColor(tok["muted"])
             painter.setPen(text_col)
-            text_rect = QRectF(badge_rect.right() + 9.0, rect.top(), max(10.0, rect.right() - badge_rect.right() - 14.0), rect.height())
+            text_rect = QRectF(
+                badge_rect.right() + 9.0,
+                rect.top(),
+                max(10.0, rect.right() - badge_rect.right() - 14.0),
+                rect.height(),
+            )
             elided = QFontMetrics(label_font).elidedText(
                 self._step_label, Qt.TextElideMode.ElideRight, int(text_rect.width())
             )
@@ -620,7 +805,7 @@ class SoftStepButton(QPushButton):
 
 
 class NoWheelComboBox(QComboBox):
-    """忽略未展开时的鼠标滚轮事件，并自绘抗锯齿右侧下拉尖角箭头，杜绝下拉框无箭头问题。"""
+    """忽略未展开时的鼠标滚轮事件，自绘右侧尖角箭头（悬停/聚焦转检测蓝 #267dff）。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -635,15 +820,15 @@ class NoWheelComboBox(QComboBox):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         dark = is_dark_theme()
         if not self.isEnabled():
-            col = QColor("#475569" if dark else "#cbd5e1")
+            col = QColor("#4a4e48" if dark else "#c8cbc3")
         elif self.hasFocus() or self.underMouse():
-            col = QColor("#a5b4fc" if dark else "#4f46e5")
+            col = QColor("#267dff")
         else:
-            col = QColor("#94a3b8" if dark else "#64748b")
+            col = QColor("#92968e" if dark else "#686b64")
         r = QRectF(self.rect())
         cx = r.right() - 14.0
         cy = r.center().y() + 0.5
-        pen = QPen(col, 1.75)
+        pen = QPen(col, 1.65)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
@@ -652,7 +837,7 @@ class NoWheelComboBox(QComboBox):
 
 
 class NoWheelSpinBox(QSpinBox):
-    """忽略鼠标滚轮事件，并自绘精致微调上下尖角箭头，确保数字步进器触感明确。"""
+    """忽略鼠标滚轮事件，自绘上下微调尖角箭头（悬停/聚焦转检测蓝 #267dff）。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -667,35 +852,33 @@ class NoWheelSpinBox(QSpinBox):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         dark = is_dark_theme()
         if not self.isEnabled():
-            col = QColor("#475569" if dark else "#cbd5e1")
+            col = QColor("#4a4e48" if dark else "#c8cbc3")
         elif self.hasFocus() or self.underMouse():
-            col = QColor("#a5b4fc" if dark else "#4f46e5")
+            col = QColor("#267dff")
         else:
-            col = QColor("#94a3b8" if dark else "#64748b")
+            col = QColor("#92968e" if dark else "#686b64")
         r = QRectF(self.rect())
         cx = r.right() - 12.0
         cy = r.center().y()
-        pen = QPen(col, 1.55)
+        pen = QPen(col, 1.5)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
-        # 上箭头
         painter.drawLine(QPointF(cx - 3.0, cy - 2.2), QPointF(cx, cy - 5.2))
         painter.drawLine(QPointF(cx, cy - 5.2), QPointF(cx + 3.0, cy - 2.2))
-        # 下箭头
         painter.drawLine(QPointF(cx - 3.0, cy + 2.2), QPointF(cx, cy + 5.2))
         painter.drawLine(QPointF(cx, cy + 5.2), QPointF(cx + 3.0, cy + 2.2))
 
 
 class CheckableItemDelegate(QStyledItemDelegate):
-    """在多选列表中基于选中态绘制 Soft UI 靛蓝复选框与语义类型微标签（数值/分类/序号），兼顾原生 isSelected() 语义。"""
+    """多选因子列表委托：电光蓝复选框 + 1px 建筑描边 + 等宽语义微标签（数值/分类/序号）。"""
 
     BOX_SIZE = 16
     LEFT_PAD = 8
     TEXT_GAP = 9
 
     @staticmethod
-    def _split_display(text: str) -> tuple[str, str, tuple[QColor, QColor] | None]:
+    def _split_display(text: str) -> tuple[str, str, tuple[QColor, QColor, QColor] | None]:
         m = _FACTOR_TAG_RE.match(text.strip())
         if not m:
             return text, "", None
@@ -703,11 +886,29 @@ class CheckableItemDelegate(QStyledItemDelegate):
         meta = m.group("meta").strip()
         dark = is_dark_theme()
         if "数值" in meta:
-            return head, meta, (QColor("#242c54"), QColor("#a5b4fc")) if dark else (QColor("#eef2ff"), QColor("#4f46e5"))
+            return (
+                head,
+                meta,
+                (QColor("#1c2230"), QColor("#fafaf8"), QColor("#2152e7"))
+                if dark
+                else (QColor("#fafaf8"), QColor("#2152e7"), QColor("#2152e7")),
+            )
         if "分类" in meta:
-            return head, meta, (QColor("#11322a"), QColor("#6ee7b7")) if dark else (QColor("#ecfdf5"), QColor("#059669"))
+            return (
+                head,
+                meta,
+                (QColor("#1b1d1b"), QColor("#fafaf8"), QColor("#3a3e39"))
+                if dark
+                else (QColor("#eeeeeb"), QColor("#202220"), QColor("#c8cbc3")),
+            )
         if "序号" in meta or "ID" in meta or "常量" in meta:
-            return head, meta, (QColor("#243249"), QColor("#94a3b8")) if dark else (QColor("#f1f5f9"), QColor("#64748b"))
+            return (
+                head,
+                meta,
+                (QColor("#191b19"), QColor("#92968e"), QColor("#2d302c"))
+                if dark
+                else (QColor("#fafaf8"), QColor("#686b64"), QColor("#d9dbd5")),
+            )
         return text, "", None
 
     def paint(self, painter: QPainter, option, index):
@@ -716,15 +917,16 @@ class CheckableItemDelegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         dark = is_dark_theme()
+        tok = theme_tokens()
         rect = option.rect.adjusted(2, 2, -2, -2)
 
         if selected:
-            painter.setPen(QPen(QColor("#3f4b86" if dark else "#c7d2fe"), 1.0))
-            painter.setBrush(QColor("#242c54" if dark else "#eef2ff"))
+            painter.setPen(QPen(QColor("#2152e7"), 1.0))
+            painter.setBrush(QColor(tok["selection_bg"]))
             painter.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 9.0, 9.0)
         elif hovered:
-            painter.setPen(QPen(QColor("#334155" if dark else "#e2e8f0"), 1.0))
-            painter.setBrush(QColor("#1e293b" if dark else "#ffffff"))
+            painter.setPen(QPen(QColor("#267dff"), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 9.0, 9.0)
 
         box_x = rect.left() + self.LEFT_PAD
@@ -732,28 +934,27 @@ class CheckableItemDelegate(QStyledItemDelegate):
         box_rect = QRect(box_x, box_y, self.BOX_SIZE, self.BOX_SIZE)
         if selected:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#6366f1"))
-            painter.drawRoundedRect(box_rect, 5, 5)
-            pen = QPen(QColor("#ffffff"), 2.0)
+            painter.setBrush(QColor("#2152e7"))
+            painter.drawRoundedRect(box_rect, 4, 4)
+            pen = QPen(QColor("#fafaf8"), 1.9)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.setPen(pen)
             painter.drawLine(box_x + 4, box_y + 8, box_x + 7, box_y + 11)
             painter.drawLine(box_x + 7, box_y + 11, box_x + 12, box_y + 5)
         else:
-            painter.setPen(QPen(QColor("#475569" if dark else "#cbd5e1"), 1.5))
-            painter.setBrush(QColor("#111a2c" if dark else "#ffffff"))
-            painter.drawRoundedRect(box_rect, 5, 5)
+            painter.setPen(QPen(QColor("#267dff" if hovered else tok["hairline_strong"]), 1.3))
+            painter.setBrush(QColor(tok["input_bg"]))
+            painter.drawRoundedRect(box_rect, 4, 4)
 
         raw_text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         head_text, meta_text, pill_colors = self._split_display(raw_text)
 
         right_limit = rect.right() - 8
         if meta_text and pill_colors is not None and rect.width() >= 190:
-            pill_bg, pill_fg = pill_colors
-            pill_font = QFont(option.font)
-            pill_font.setPointSizeF(7.7)
-            pill_font.setWeight(QFont.Weight.DemiBold)
+            pill_bg, pill_fg, pill_bd = pill_colors
+            pill_font = QFont("Consolas", 8)
+            pill_font.setPointSizeF(7.4)
             pfm = QFontMetrics(pill_font)
             short_meta = meta_text if pfm.horizontalAdvance(meta_text) <= 108 else pfm.elidedText(
                 meta_text, Qt.TextElideMode.ElideRight, 108
@@ -766,9 +967,9 @@ class CheckableItemDelegate(QStyledItemDelegate):
                 pill_w,
                 pill_h,
             )
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush((QColor("#1e293b") if dark else QColor("#ffffff")) if selected else pill_bg)
-            painter.drawRoundedRect(pill_rect, 7.0, 7.0)
+            painter.setPen(QPen(pill_bd, 0.9))
+            painter.setBrush(pill_bg)
+            painter.drawRoundedRect(pill_rect, 9.5, 9.5)
             painter.setFont(pill_font)
             painter.setPen(pill_fg)
             painter.drawText(pill_rect, int(Qt.AlignmentFlag.AlignCenter), short_meta)
@@ -787,9 +988,9 @@ class CheckableItemDelegate(QStyledItemDelegate):
         font.setWeight(QFont.Weight.DemiBold if selected else QFont.Weight.Normal)
         painter.setFont(font)
         if selected:
-            painter.setPen(QColor("#e0e7ff" if dark else "#3730a3"))
+            painter.setPen(QColor("#fafaf8" if dark else "#2152e7"))
         else:
-            painter.setPen(QColor("#e2e8f0" if dark else "#0f172a"))
+            painter.setPen(QColor(tok["text"]))
         elided = QFontMetrics(font).elidedText(display_text, Qt.TextElideMode.ElideRight, text_rect.width())
         painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), elided)
         painter.restore()
@@ -809,7 +1010,6 @@ class CheckableFactorList(QListWidget):
         self.setMouseTracking(True)
 
     def apply_filter(self, keyword: str) -> int:
-        """按关键字过滤可见项（不清除已选状态），返回当前可见项数量。"""
         needle = (keyword or "").strip().lower()
         visible = 0
         for i in range(self.count()):
@@ -842,19 +1042,15 @@ class ElidedLabel(QLabel):
 
 
 class StatusPillLabel(ElidedLabel):
-    """顶栏状态胶囊：左侧自动绘制语义实时圆点与柔光环，右侧自动省略长文本，保持 text() 原语义。"""
+    """Studio Nav 等宽坐标状态胶囊：左侧绘制精简语义圆点（电光蓝 / 信号红 / 墨灰）。"""
 
     def _dot_color(self) -> QColor:
         t = self.text()
-        if any(k in t for k in ("失败", "错误")):
-            return QColor("#ec4899")
-        if any(k in t for k in ("提示", "取消", "更改")):
-            return QColor("#f59e0b")
-        if any(k in t for k in ("完成", "已加载", "已生成", "已保存", "已排除", "已根据")):
-            return QColor("#10b981")
-        if "正在" in t:
-            return QColor("#6366f1")
-        return QColor("#94a3b8")
+        if any(k in t for k in ("失败", "错误", "提示", "取消", "更改")):
+            return QColor("#ec353e")
+        if any(k in t for k in ("完成", "已加载", "已生成", "已保存", "已排除", "已根据", "正在", "已复制")):
+            return QColor("#2152e7")
+        return QColor("#686b64")
 
     def sizeHint(self):  # noqa: N802
         base = super().sizeHint()
@@ -871,15 +1067,11 @@ class StatusPillLabel(ElidedLabel):
         dot_col = self._dot_color()
         cx = rect.left() + 5.5
         cy = rect.center().y() + 0.5
-        halo = QColor(dot_col)
-        halo.setAlpha(42)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(halo)
-        painter.drawEllipse(QPointF(cx, cy), 5.5, 5.5)
         painter.setBrush(dot_col)
-        painter.drawEllipse(QPointF(cx, cy), 3.1, 3.1)
+        painter.drawEllipse(QPointF(cx, cy), 3.0, 3.0)
 
-        text_rect = rect.adjusted(16, 0, 0, 0)
+        text_rect = rect.adjusted(15, 0, 0, 0)
         metrics = QFontMetrics(self.font())
         elided = metrics.elidedText(self.text(), self._elide_mode, max(10, text_rect.width()))
         painter.setPen(self.palette().color(self.foregroundRole()))
@@ -887,7 +1079,7 @@ class StatusPillLabel(ElidedLabel):
 
 
 class EmptyStateCard(QFrame):
-    """精细空状态引导卡片：用于未导入数据时的拖放区与未运行分析时的结果引导区。"""
+    """量化线场 17px 空状态引导卡片：内嵌四档竖线生成式标识条 + 衬线标题 + 等宽格式标签 + 胶囊按钮。"""
 
     def __init__(
         self,
@@ -900,6 +1092,8 @@ class EmptyStateCard(QFrame):
         action_text: str | None = None,
         action_callback=None,
         subtle: bool = False,
+        field_surface: str | None = None,
+        field_pattern: str = "data",
         parent=None,
     ):
         super().__init__(parent)
@@ -909,11 +1103,25 @@ class EmptyStateCard(QFrame):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 14, 24, 14)
-        outer.setSpacing(6)
+        outer.setSpacing(7)
         outer.addStretch(1)
 
-        chip = SoftIconChip(icon_name, variant=variant, size=40, font_pt=13)
-        outer.addWidget(chip, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.line_field: QuantizedLineFieldWidget | None = None
+        if field_surface:
+            field = QuantizedLineFieldWidget(
+                surface=field_surface,
+                pattern=field_pattern,
+                columns=20,
+                rows=3,
+                corner_radius=12.0,
+                parent=self,
+            )
+            field.setFixedSize(168, 46)
+            outer.addWidget(field, 0, Qt.AlignmentFlag.AlignHCenter)
+            self.line_field = field
+        else:
+            chip = SoftIconChip(icon_name, variant=variant, size=38, font_pt=13)
+            outer.addWidget(chip, 0, Qt.AlignmentFlag.AlignHCenter)
 
         title_lbl = QLabel(title)
         title_lbl.setObjectName("emptyTitle")
@@ -942,7 +1150,7 @@ class EmptyStateCard(QFrame):
         if action_text:
             btn = QPushButton(action_text)
             btn.setObjectName("secondaryButton")
-            btn.setIcon(vector_icon("folder", "#4338ca", size=14))
+            btn.setIcon(vector_icon("folder", "#2152e7", size=14))
             btn.setIconSize(QSize(14, 14))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             if action_callback is not None:
@@ -955,7 +1163,7 @@ class EmptyStateCard(QFrame):
 
 
 class DropOverlay(QWidget):
-    """拖入 Excel / CSV 悬停工作台时的柔光半透明引导蒙层，提供明确的放手导入反馈。"""
+    """拖入 Excel / CSV 悬停工作台时的量化线场引导蒙层（2px 检测蓝 #267dff 扫描框 + 纸面/暗夜卡）。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -976,52 +1184,46 @@ class DropOverlay(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         dark = is_dark_theme()
         full = QRectF(self.rect())
-        painter.fillRect(full, QColor(15, 23, 42, 210) if dark else QColor(241, 245, 249, 198))
+        painter.fillRect(full, QColor(17, 18, 18, 214) if dark else QColor(250, 250, 248, 214))
 
         inset = full.adjusted(22, 22, -22, -22)
-        pen = QPen(QColor("#818cf8" if dark else "#6366f1"), 2.2, Qt.PenStyle.DashLine)
-        pen.setDashPattern([7.0, 5.0])
+        pen = QPen(QColor("#267dff"), 2.0, Qt.PenStyle.DashLine)
+        pen.setDashPattern([6.0, 5.0])
         painter.setPen(pen)
-        painter.setBrush(QColor(36, 44, 84, 185) if dark else QColor(238, 242, 255, 215))
-        painter.drawRoundedRect(inset, 24.0, 24.0)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(inset, 17.0, 17.0)
 
-        # 中央提示卡片
         card_w = min(380.0, inset.width() - 40.0)
-        card_h = 152.0
+        card_h = 148.0
         card = QRectF(
             inset.center().x() - card_w / 2.0,
             inset.center().y() - card_h / 2.0,
             card_w,
             card_h,
         )
-        painter.setPen(QPen(QColor("#3f4b86" if dark else "#c7d2fe"), 1.2))
-        painter.setBrush(QColor("#1e293b" if dark else "#ffffff"))
-        painter.drawRoundedRect(card, 20.0, 20.0)
+        painter.setPen(QPen(QColor("#2152e7"), 1.2))
+        painter.setBrush(QColor("#151715" if dark else "#fafaf8"))
+        painter.drawRoundedRect(card, 17.0, 17.0)
 
-        icon_bg = QRectF(card.center().x() - 24.0, card.top() + 20.0, 48.0, 48.0)
+        icon_bg = QRectF(card.center().x() - 22.0, card.top() + 20.0, 44.0, 44.0)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#242c54" if dark else "#eef2ff"))
+        painter.setBrush(QColor("#2152e7"))
         painter.drawEllipse(icon_bg)
-        draw_vector_icon(
-            painter, "upload", icon_bg.adjusted(11.0, 11.0, -11.0, -11.0), QColor("#a5b4fc" if dark else "#4f46e5")
-        )
+        draw_vector_icon(painter, "upload", icon_bg.adjusted(10.0, 10.0, -10.0, -10.0), QColor("#fafaf8"))
 
-        title_font = QFont(self.font())
-        title_font.setPointSizeF(11.0)
-        title_font.setWeight(QFont.Weight.Bold)
+        title_font = QFont("Georgia", 12)
         painter.setFont(title_font)
-        painter.setPen(QColor("#f1f5f9" if dark else "#0f172a"))
+        painter.setPen(QColor("#fafaf8" if dark else "#202220"))
         painter.drawText(
             QRectF(card.left() + 16.0, icon_bg.bottom() + 10.0, card.width() - 32.0, 24.0),
             int(Qt.AlignmentFlag.AlignCenter),
             "松开鼠标，立即导入数据文件",
         )
 
-        sub_font = QFont(self.font())
-        sub_font.setPointSizeF(8.8)
+        sub_font = QFont("Consolas", 9)
         painter.setFont(sub_font)
-        painter.setPen(QColor("#a5b4fc" if dark else "#4f46e5") if self._file_name else QColor("#94a3b8" if dark else "#64748b"))
-        sub_text = self._file_name or "支持 .xlsx · .xlsm · .csv"
+        painter.setPen(QColor("#2152e7" if not dark else "#fafaf8") if self._file_name else QColor("#686b64"))
+        sub_text = self._file_name or ".xlsx · .xlsm · .csv"
         elided = QFontMetrics(sub_font).elidedText(sub_text, Qt.TextElideMode.ElideMiddle, int(card.width() - 36))
         painter.drawText(
             QRectF(card.left() + 16.0, icon_bg.bottom() + 36.0, card.width() - 32.0, 22.0),
@@ -1049,7 +1251,6 @@ class CopyableTableView(QTableView):
         super().keyPressEvent(event)
 
     def copy_selection_to_clipboard(self, *, include_headers: bool = False) -> bool:
-        """将当前选中单元格区域整理为 TSV 文本并写入剪贴板，支持粘贴到 Excel / WPS。"""
         sel_model = self.selectionModel()
         model = self.model()
         if sel_model is None or model is None:
@@ -1116,7 +1317,7 @@ class CopyableTableView(QTableView):
 
 
 class HistoryItemDelegate(QStyledItemDelegate):
-    """历史报告弹窗精致双行卡片委托：突出分析方法、样本量微标签、右对齐时间戳与结论摘要。"""
+    """历史报告弹窗双行卡片委托：1px 建筑标尺描边、电光蓝选中态、检测蓝悬停边线与等宽坐标时间戳。"""
 
     def paint(self, painter: QPainter, option, index):
         painter.save()
@@ -1124,18 +1325,19 @@ class HistoryItemDelegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         dark = is_dark_theme()
+        tok = theme_tokens()
         rect = option.rect.adjusted(2, 3, -2, -3)
 
         if selected:
-            painter.setPen(QPen(QColor("#6366f1" if dark else "#a5b4fc"), 1.2))
-            painter.setBrush(QColor("#242c54" if dark else "#eef2ff"))
+            painter.setPen(QPen(QColor("#2152e7"), 1.25))
+            painter.setBrush(QColor(tok["selection_bg"]))
         elif hovered:
-            painter.setPen(QPen(QColor("#3b4c68" if dark else "#dbe3ee"), 1.0))
-            painter.setBrush(QColor("#243249" if dark else "#ffffff"))
+            painter.setPen(QPen(QColor("#267dff"), 1.0))
+            painter.setBrush(QColor(tok["cloud"]))
         else:
-            painter.setPen(QPen(QColor("#263449" if dark else "#eef2f6"), 1.0))
-            painter.setBrush(QColor("#1e293b" if dark else "#ffffff"))
-        painter.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 11.0, 11.0)
+            painter.setPen(QPen(QColor(tok["rule"]), 1.0))
+            painter.setBrush(QColor(tok["cloud"]))
+        painter.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 12.0, 12.0)
 
         meta = index.data(Qt.ItemDataRole.UserRole + 2)
         if not isinstance(meta, dict):
@@ -1152,33 +1354,28 @@ class HistoryItemDelegate(QStyledItemDelegate):
         inner = rect.adjusted(12, 8, -12, -8)
         top_h = 22
 
-        # 右上时间戳
-        stamp_font = QFont(option.font)
-        stamp_font.setPointSizeF(8.2)
+        stamp_font = QFont("Consolas", 8)
+        stamp_font.setPointSizeF(7.9)
         sfm = QFontMetrics(stamp_font)
         stamp_w = sfm.horizontalAdvance(stamp) + 4 if stamp else 0
         if stamp:
             painter.setFont(stamp_font)
-            painter.setPen(QColor("#94a3b8"))
+            painter.setPen(QColor(tok["muted"]))
             painter.drawText(
                 QRect(inner.right() - stamp_w, inner.top(), stamp_w, top_h),
                 int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
                 stamp,
             )
 
-        # 左上方法名 + 样本量微胶囊 + 文件名
         title_font = QFont(option.font)
-        title_font.setPointSizeF(9.5)
+        title_font.setPointSizeF(9.3)
         title_font.setWeight(QFont.Weight.DemiBold)
         tfm = QFontMetrics(title_font)
         max_title_w = max(80, inner.width() - stamp_w - 10)
         cursor_x = inner.left()
         title_elided = tfm.elidedText(method, Qt.TextElideMode.ElideRight, max_title_w)
         painter.setFont(title_font)
-        if selected:
-            painter.setPen(QColor("#e0e7ff" if dark else "#3730a3"))
-        else:
-            painter.setPen(QColor("#f1f5f9" if dark else "#0f172a"))
+        painter.setPen(QColor("#fafaf8" if dark else "#2152e7") if selected else QColor(tok["text"]))
         painter.drawText(
             QRect(cursor_x, inner.top(), max_title_w, top_h),
             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
@@ -1187,42 +1384,40 @@ class HistoryItemDelegate(QStyledItemDelegate):
         cursor_x += tfm.horizontalAdvance(title_elided) + 8
 
         if n_text and cursor_x + 48 < inner.right() - stamp_w:
-            pill_font = QFont(option.font)
-            pill_font.setPointSizeF(7.8)
-            pill_font.setWeight(QFont.Weight.DemiBold)
+            pill_font = QFont("Consolas", 8)
+            pill_font.setPointSizeF(7.6)
             pfm = QFontMetrics(pill_font)
             pw = pfm.horizontalAdvance(n_text) + 12
             prect = QRectF(cursor_x, inner.top() + 2, pw, 18)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush((QColor("#1e293b") if dark else QColor("#ffffff")) if selected else QColor("#242c54" if dark else "#eef2ff"))
-            painter.drawRoundedRect(prect, 7.0, 7.0)
+            painter.setPen(QPen(QColor("#2152e7"), 0.9))
+            painter.setBrush(QColor(tok["cloud"]))
+            painter.drawRoundedRect(prect, 9.0, 9.0)
             painter.setFont(pill_font)
-            painter.setPen(QColor("#a5b4fc" if dark else "#4f46e5"))
+            painter.setPen(QColor("#fafaf8" if dark else "#2152e7"))
             painter.drawText(prect, int(Qt.AlignmentFlag.AlignCenter), n_text)
             cursor_x += int(pw) + 8
 
         if file_name and cursor_x + 40 < inner.right() - stamp_w:
-            file_font = QFont(option.font)
-            file_font.setPointSizeF(8.3)
+            file_font = QFont("Consolas", 8)
+            file_font.setPointSizeF(8.0)
             ffm = QFontMetrics(file_font)
             rem = inner.right() - stamp_w - cursor_x - 8
             f_elided = ffm.elidedText(file_name, Qt.TextElideMode.ElideMiddle, max(20, rem))
             painter.setFont(file_font)
-            painter.setPen(QColor("#94a3b8" if dark else "#64748b"))
+            painter.setPen(QColor(tok["muted"]))
             painter.drawText(
                 QRect(cursor_x, inner.top(), max(20, rem), top_h),
                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                 f_elided,
             )
 
-        # 第二行结论摘要
         if conclusion:
             sub_font = QFont(option.font)
-            sub_font.setPointSizeF(8.5)
+            sub_font.setPointSizeF(8.4)
             sub_fm = QFontMetrics(sub_font)
             sub_rect = QRect(inner.left(), inner.top() + top_h + 3, inner.width(), max(16, inner.height() - top_h - 3))
             painter.setFont(sub_font)
-            painter.setPen(QColor("#cbd5e1" if dark else "#475569"))
+            painter.setPen(QColor(tok["text_secondary"]))
             painter.drawText(
                 sub_rect,
                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
@@ -1328,9 +1523,9 @@ class DataFramePreviewModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.BackgroundRole:
             dark = is_dark_theme()
             if abs_row in self._highlight_rows:
-                return QBrush(QColor("#332610" if dark else "#fffbeb"))
+                return QBrush(QColor("#2a1719" if dark else "#fdf1f2"))
             if is_missing:
-                return QBrush(QColor("#162033" if dark else "#f1f5f9"))
+                return QBrush(QColor("#1b1d1b" if dark else "#eeeeeb"))
             return None
 
         if role == Qt.ItemDataRole.TextAlignmentRole:

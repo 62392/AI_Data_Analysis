@@ -64,6 +64,7 @@ from src.ui import (  # noqa: E402
     HistoryDialog,
     NoWheelComboBox,
     NoWheelSpinBox,
+    QuantizedLineFieldWidget,
     ResultPanelMixin,
     ScopeDialog,
     SettingsDialog,
@@ -82,6 +83,7 @@ from src.ui import (  # noqa: E402
     get_theme_mode,
     is_dark_theme,
     pulse_status_pill,
+    quantized_app_icon,
     set_theme_mode,
     theme_tokens,
     vector_icon,
@@ -108,6 +110,10 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         app = QApplication.instance()
         if app is not None and not isinstance(app.style(), SoftUIStyle):
             app.setStyle(SoftUIStyle("Fusion"))
+        app_icon = quantized_app_icon()
+        if app is not None:
+            app.setWindowIcon(app_icon)
+        self.setWindowIcon(app_icon)
         self.setWindowTitle("AI 数据分析工作台")
         self.setMinimumSize(self.MIN_WINDOW_WIDTH, self.MIN_WINDOW_HEIGHT)
         self.setAcceptDrops(True)
@@ -404,11 +410,21 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         header.setObjectName("header")
         self.header_frame = header
         hbox = QHBoxLayout(header)
-        hbox.setContentsMargins(6, 4, 10, 6)
+        hbox.setContentsMargins(10, 6, 10, 10)
         hbox.setSpacing(12)
 
-        brand_chip = SoftIconChip("sparkles", variant="indigo", size=38, font_pt=14)
-        hbox.addWidget(brand_chip, 0)
+        self.brand_field = QuantizedLineFieldWidget(
+            surface="blue",
+            pattern="brand",
+            columns=7,
+            rows=2,
+            corner_radius=10.0,
+            drift_enabled=False,
+            hover_spring=False,
+        )
+        self.brand_field.setFixedSize(36, 36)
+        self.brand_field.setToolTip("AI 数据分析工作台 · 量化线场图标")
+        hbox.addWidget(self.brand_field, 0)
 
         title_block = QVBoxLayout()
         title_block.setSpacing(1)
@@ -436,7 +452,7 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
 
         self.settings_button = QPushButton("设置")
         self.settings_button.setObjectName("headerActionButton")
-        self.settings_button.setIcon(vector_icon("settings", "#475569", active_color="#4f46e5", size=14))
+        self.settings_button.setIcon(vector_icon("settings", "#202220", active_color="#267dff", size=14))
         self.settings_button.setIconSize(QSize(14, 14))
         self.settings_button.setToolTip("配置统计引擎模式与 LLM AI 深度解读 (Ctrl+,)")
         self.settings_button.clicked.connect(self.open_settings_dialog)
@@ -503,8 +519,8 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         row_scope = QHBoxLayout()
         row_scope.setSpacing(8)
         self.sheet_combo = NoWheelComboBox()
-        self.sheet_combo.setMinimumWidth(124)
-        self.sheet_combo.setMaximumWidth(196)
+        self.sheet_combo.setMinimumWidth(148)
+        self.sheet_combo.setMaximumWidth(210)
         self.sheet_combo.currentTextChanged.connect(self.load_sheet_async)
         self.header_row_spin = NoWheelSpinBox()
         self.header_row_spin.setRange(1, 50)
@@ -574,7 +590,7 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         side_head.addWidget(self.workflow_title, 1)
         self.sidebar_toggle_btn = QPushButton("")
         self.sidebar_toggle_btn.setObjectName("sidebarToggleBtn")
-        self.sidebar_toggle_btn.setIcon(vector_icon("chevron_left", "#64748b", active_color="#4f46e5", size=14))
+        self.sidebar_toggle_btn.setIcon(vector_icon("chevron_left", "#686b64", active_color="#267dff", size=14))
         self.sidebar_toggle_btn.setIconSize(QSize(14, 14))
         self.sidebar_toggle_btn.setFixedSize(26, 26)
         self.sidebar_toggle_btn.setToolTip("收起/展开左侧工作流程栏，释放横向空间 (Ctrl+B)")
@@ -582,17 +598,30 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         side_head.addWidget(self.sidebar_toggle_btn, 0)
         side_layout.addLayout(side_head)
 
+        self.sidebar_field = QuantizedLineFieldWidget(
+            surface="pale",
+            pattern="wave",
+            columns=16,
+            rows=2,
+            corner_radius=12.0,
+            drift_enabled=True,
+            hover_spring=False,
+        )
+        self.sidebar_field.setFixedHeight(32)
+        self.sidebar_field.setToolTip("Pale Card 量化线场 · 1·2·3·4px 离散竖线")
+        side_layout.addWidget(self.sidebar_field)
+
         step_row = QHBoxLayout()
         step_row.setContentsMargins(2, 0, 0, 0)
         step_row.setSpacing(8)
         tok = theme_tokens()
-        self.step_progress = SmoothProgressBar(fill_color=tok["mint"], track_color=tok["side_progress_track"])
+        self.step_progress = SmoothProgressBar(fill_color=tok["indigo"], track_color=tok["side_progress_track"])
         self.step_progress.setOrientation(Qt.Orientation.Vertical)
         self.step_progress.setRange(0, 4)
         self.step_progress.setValue(0)
         self.step_progress.setTextVisible(False)
         self.step_progress.setInvertedAppearance(True)
-        self.step_progress.setFixedSize(6, 174)
+        self.step_progress.setFixedSize(4, 174)
         self.step_progress.setObjectName("sideProgress")
         step_row.addWidget(self.step_progress, 0, Qt.AlignmentFlag.AlignVCenter)
         step_labels = QVBoxLayout()
@@ -637,6 +666,7 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         for widget in (
             self._side_icon_chip,
             self.workflow_title,
+            self.sidebar_field,
             self.step_progress,
             self.step_status_label,
             self.sidebar_note,
@@ -650,8 +680,8 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
             button.style().unpolish(button)
             button.style().polish(button)
 
-        muted = "#94a3b8" if is_dark_theme() else "#64748b"
-        act = "#a5b4fc" if is_dark_theme() else "#4f46e5"
+        muted = "#92968e" if is_dark_theme() else "#686b64"
+        act = "#267dff"
         if target:
             self._side_layout.setContentsMargins(4, 12, 6, 12)
             self.sidebar_toggle_btn.setIcon(vector_icon("chevron_right", muted, active_color=act, size=14))
@@ -719,6 +749,7 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
 
     def _on_alpha_changed(self, *_args) -> None:
         self._configuration_changed()
+        self._update_footer_coords()
         if self.scope_df is not None and not self.scope_df.empty:
             self._spec_debounce_timer.start()
 
@@ -730,8 +761,40 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         ai_text = "LLM" if llm_on else "规则"
         self.engine_badge.setText(f"{mode_text} · {ai_text}")
         self.engine_badge.setToolTip(
-            f"统计引擎策略：{mode_text}\nAI 解读：{'LLM 深度解读（' + str(llm.get('model') or '') + '）' if llm_on else '本地规则引擎（离线）'}\n点击右上角「⚙ 设置」修改"
+            f"统计引擎策略：{mode_text}\nAI 解读：{'LLM 深度解读（' + str(llm.get('model') or '') + '）' if llm_on else '本地规则引擎（离线）'}\n点击右上角「设置」修改"
         )
+        self._update_footer_coords()
+
+    def _build_annotation_footer(self) -> QFrame:
+        """构建量化线场规范要求的 Annotation Footer（1px 顶线 + 左端简注 + 右端等宽坐标读数）。"""
+        footer = QFrame()
+        footer.setObjectName("annotationFooter")
+        self.annotation_footer = footer
+        row = QHBoxLayout(footer)
+        row.setContentsMargins(16, 6, 16, 6)
+        row.setSpacing(12)
+
+        note = QLabel("QUANTIZED LINE FIELD · 四档竖线 1·2·3·4px · 静态零阴影")
+        note.setObjectName("footerNote")
+        row.addWidget(note, 1)
+
+        self.footer_coord_label = QLabel("α=0.05  ·  自动 · 规则  ·  未载入数据")
+        self.footer_coord_label.setObjectName("footerCoord")
+        self.footer_coord_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self.footer_coord_label, 0)
+        return footer
+
+    def _update_footer_coords(self) -> None:
+        if not hasattr(self, "footer_coord_label"):
+            return
+        alpha_str = f"α={self._current_alpha():g}"
+        eng = self.engine_badge.text() if hasattr(self, "engine_badge") else "自动 · 规则"
+        if self.scope_df is not None and self.df is not None:
+            scope_str = f"{len(self.scope_df):,}/{len(self.df):,} × {len(self.scope_df.columns)}"
+        else:
+            scope_str = "未载入数据"
+        mode_tag = "NIGHT" if is_dark_theme() else "PAPER"
+        self.footer_coord_label.setText(f"{mode_tag}  ·  {alpha_str}  ·  {eng}  ·  {scope_str}")
 
     def open_settings_dialog(self) -> None:
         dialog = SettingsDialog(self)
@@ -758,17 +821,19 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
     def apply_theme(self, mode: str, *, persist: bool = True) -> str:
         """应用指定主题并实时刷新样式表、矢量图标、进度条轨道、芯片配色与结果 HTML。"""
         applied = set_theme_mode(mode)
-        dark = applied == "dark"
         tok = theme_tokens(applied)
         self.setStyleSheet(build_stylesheet(applied))
         if hasattr(self, "step_progress"):
-            self.step_progress.set_colors(fill_color=tok["mint"], track_color=tok["side_progress_track"])
+            self.step_progress.set_colors(fill_color=tok["indigo"], track_color=tok["side_progress_track"])
         if hasattr(self, "task_progress"):
             self.task_progress.set_colors(fill_color=tok["indigo"], track_color=tok["progress_track"])
         self._refresh_theme_icons()
         for chip in self.findChildren(SoftIconChip):
             chip._apply_style(chip._hover_t)
             chip.update()
+        for field in self.findChildren(QuantizedLineFieldWidget):
+            field.update()
+        self._update_footer_coords()
         if hasattr(self, "table"):
             self.table.viewport().update()
         if self.last_result is not None:
@@ -779,37 +844,38 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         return applied
 
     def _refresh_theme_icons(self) -> None:
-        """按当前浅/深主题重新着色全部按钮矢量图标，确保深色模式下同样清晰锐利。"""
+        """按当前纸面 / 暗夜主题重新着色全部按钮矢量图标，悬停态统一指向 Detection Blue (#267dff)。"""
         dark = is_dark_theme()
-        fg = "#cbd5e1" if dark else "#475569"
-        accent = "#a5b4fc" if dark else "#4338ca"
-        muted = "#94a3b8" if dark else "#64748b"
-        dis = "#475569" if dark else "#94a3b8"
+        fg = "#d2d4ce" if dark else "#202220"
+        accent = "#fafaf8" if dark else "#2152e7"
+        hover_det = "#267dff"
+        muted = "#92968e" if dark else "#686b64"
+        dis = "#4a4e48" if dark else "#c8cbc3"
 
         if hasattr(self, "theme_toggle_btn"):
             if dark:
-                self.theme_toggle_btn.setIcon(vector_icon("sun", "#fbbf24", active_color="#fde68a", size=15))
-                self.theme_toggle_btn.setToolTip("当前为深色护眼主题，点击切换为浅色柔和主题")
+                self.theme_toggle_btn.setIcon(vector_icon("sun", "#fafaf8", active_color=hover_det, size=15))
+                self.theme_toggle_btn.setToolTip("当前为暗夜线场（Night Field），点击切换为纸面线场（Paper Light）")
             else:
-                self.theme_toggle_btn.setIcon(vector_icon("moon", "#475569", active_color="#4f46e5", size=15))
-                self.theme_toggle_btn.setToolTip("当前为浅色柔和主题，点击切换为深色护眼主题")
+                self.theme_toggle_btn.setIcon(vector_icon("moon", "#202220", active_color=hover_det, size=15))
+                self.theme_toggle_btn.setToolTip("当前为纸面线场（Paper Light），点击切换为暗夜线场（Night Field）")
             self.theme_toggle_btn.setIconSize(QSize(15, 15))
 
         mapping = (
-            ("settings_button", "settings", fg, accent, 14),
-            ("browse_button", "folder", accent, accent, 13),
-            ("recent_files_button", "clock", fg, accent, 13),
-            ("design_button", "flask", fg, accent, 13),
-            ("doe_analysis_button", "chart", fg, accent, 13),
-            ("history_button", "clock", fg, accent, 13),
-            ("scope_button", "filter", fg, accent, 13),
-            ("choose_output_button", "folder", fg, accent, 13),
-            ("plan_button", "wand", accent, accent, 13),
-            ("open_report_button", "folder", fg, accent, 14),
-            ("export_button", "export", fg, accent, 14),
-            ("fs_open_report_btn", "folder", fg, accent, 13),
-            ("fs_export_btn", "export", fg, accent, 13),
-            ("copy_summary_btn", "copy", fg, accent, 13),
+            ("settings_button", "settings", fg, hover_det, 14),
+            ("browse_button", "folder", accent, hover_det, 13),
+            ("recent_files_button", "clock", fg, hover_det, 13),
+            ("design_button", "flask", fg, hover_det, 13),
+            ("doe_analysis_button", "chart", fg, hover_det, 13),
+            ("history_button", "clock", fg, hover_det, 13),
+            ("scope_button", "filter", fg, hover_det, 13),
+            ("choose_output_button", "folder", fg, hover_det, 13),
+            ("plan_button", "wand", accent, hover_det, 13),
+            ("open_report_button", "folder", fg, hover_det, 14),
+            ("export_button", "export", fg, hover_det, 14),
+            ("fs_open_report_btn", "folder", fg, hover_det, 13),
+            ("fs_export_btn", "export", fg, hover_det, 13),
+            ("copy_summary_btn", "copy", fg, hover_det, 13),
         )
         for attr, icon_name, col, act_col, sz in mapping:
             btn = getattr(self, attr, None)
@@ -818,16 +884,16 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
 
         if hasattr(self, "sidebar_toggle_btn"):
             chev = "chevron_right" if self.is_sidebar_collapsed else "chevron_left"
-            self.sidebar_toggle_btn.setIcon(vector_icon(chev, muted, active_color=accent, size=14))
+            self.sidebar_toggle_btn.setIcon(vector_icon(chev, muted, active_color=hover_det, size=14))
         if hasattr(self, "spec_toggle_btn"):
             chev = "chevron_down" if self.spec_wrap.isVisible() else "chevron_right"
-            self.spec_toggle_btn.setIcon(vector_icon(chev, muted, active_color=accent, size=13))
+            self.spec_toggle_btn.setIcon(vector_icon(chev, muted, active_color=hover_det, size=13))
         if hasattr(self, "result_expand_btn") and not self.is_result_expanded:
-            self.result_expand_btn.setIcon(vector_icon("expand", fg, active_color=accent, size=13))
+            self.result_expand_btn.setIcon(vector_icon("expand", fg, active_color=hover_det, size=13))
         if hasattr(self, "result_fullscreen_btn") and not self.is_result_fullscreen:
-            self.result_fullscreen_btn.setIcon(vector_icon("maximize", fg, active_color=accent, size=13))
+            self.result_fullscreen_btn.setIcon(vector_icon("maximize", fg, active_color=hover_det, size=13))
         if hasattr(self, "preview_empty_card") and self.preview_empty_card.action_button is not None:
-            self.preview_empty_card.action_button.setIcon(vector_icon("folder", accent, size=14))
+            self.preview_empty_card.action_button.setIcon(vector_icon("folder", accent, active_color=hover_det, size=14))
 
     def _build_plan_panel(self) -> QFrame:
         plan = QFrame()
@@ -905,7 +971,7 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         body_row.setSpacing(10)
         body_row.addWidget(self._build_sidebar(), 0)
 
-        # 一体化云白主工作区：包含数据源控制条 + 分析方案 + 预览与结果，全界面唯一柔和外投影，彻底消除模块割裂与阴影叠加
+        # 一体化纸面/暗夜建筑卡片主工作区：17px 圆角 + 1px #d9dbd5 精密线框 + 顶部数据源条 + 底部坐标注脚
         workspace_card = SoftCard(hover_glow=False)
         workspace_card.setObjectName("workspaceCard")
         ws_layout = QVBoxLayout(workspace_card)
@@ -919,8 +985,9 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         split.addWidget(self._build_plan_panel())
         split.addWidget(self._build_right_panels())
         ws_layout.addWidget(split, 1)
+        ws_layout.addWidget(self._build_annotation_footer(), 0)
 
-        self.workspace_shell = wrap_soft_card(workspace_card, pad_left=8, pad_top=6, pad_right=10, pad_bottom=14)
+        self.workspace_shell = wrap_soft_card(workspace_card, pad_left=2, pad_top=2, pad_right=2, pad_bottom=4)
         body_row.addWidget(self.workspace_shell, 1)
         page.addLayout(body_row, 1)
 
@@ -984,7 +1051,7 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         return False
 
     def _install_soft_input_animations(self) -> None:
-        """为主要输入控件挂载 300ms Soft UI 聚焦柔光外环过渡动画。"""
+        """为主要输入控件挂载 Detection Blue (#267dff) 1.5px 聚焦边框动画。"""
         self._input_animators = []
         for field in (
             self.intent_edit,
@@ -996,12 +1063,12 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
             self.explore_group_combo,
             self.method_combo,
         ):
-            self._input_animators.append(SoftInputFocusAnimator(field))
+            self._input_animators.append(SoftInputFocusAnimator(field, radius=12, padding="5px 12px"))
         self._input_animators.append(
-            SoftInputFocusAnimator(self.explore_factor_search, radius=11, padding="3px 12px")
+            SoftInputFocusAnimator(self.explore_factor_search, radius=12, padding="3px 12px")
         )
         self._input_animators.append(
-            SoftInputFocusAnimator(self.alpha_edit, rest_bg="#ffffff", radius=9, padding="2px 8px")
+            SoftInputFocusAnimator(self.alpha_edit, radius=10, padding="2px 8px")
         )
 
     def _on_mode_tab_changed(self, index: int) -> None:
@@ -1266,6 +1333,7 @@ class QtWorkbench(ExplorePanelMixin, ClassicPanelMixin, ResultPanelMixin, QMainW
         self._check_summary_row_alert()
         self._refresh_preview_table()
         self._refresh_stepper()
+        self._update_footer_coords()
 
     def _check_summary_row_alert(self):
         """检测当前数据范围末尾是否混入合计/SUM 行，并展示醒目提示与定位/一键排除入口。"""
@@ -1599,6 +1667,7 @@ def main():
     setup_logging(console_level=logging.INFO)
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("AI 数据分析工作台")
+    app.setWindowIcon(quantized_app_icon())
     app.setStyle(SoftUIStyle("Fusion"))
     window = QtWorkbench()
     screen = window.screen() or app.primaryScreen()

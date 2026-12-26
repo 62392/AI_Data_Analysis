@@ -23,11 +23,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-# StyleKit Soft UI 标准动效时长（ms）
-DURATION_FAST = 220
-DURATION_STANDARD = 300
-DURATION_SMOOTH = 360
-DURATION_SLOW = 460
+# StyleKit 量化线场标准动效时长（ms）：Source Button 150ms、标准过渡 240ms
+DURATION_FAST = 150
+DURATION_STANDARD = 240
+DURATION_SMOOTH = 300
+DURATION_SLOW = 420
 
 
 def is_reduced_motion() -> bool:
@@ -167,12 +167,12 @@ def pulse_status_pill(
         return None
 
     t = theme_tokens()
-    c_peak_bg = QColor(peak_bg or t["mint_tint"])
+    c_peak_bg = QColor(peak_bg or t["surface_subtle"])
     c_rest_bg = QColor(rest_bg or t["cloud"])
-    c_peak_fg = QColor(peak_fg or t["mint_text"])
-    c_rest_fg = QColor(rest_fg or t["indigo_text"])
-    c_peak_bd = QColor(t["mint_border"])
-    c_rest_bd = QColor(t["hairline"])
+    c_peak_fg = QColor(peak_fg or t["electric_blue"])
+    c_rest_fg = QColor(rest_fg or t["text"])
+    c_peak_bd = QColor(peak_fg or t["detection_blue"])
+    c_rest_bd = QColor(t["rule"])
     anim = QVariantAnimation(label)
     anim.setDuration(dur)
     anim.setStartValue(0.0)
@@ -185,7 +185,7 @@ def pulse_status_pill(
         bd = blend_color(c_peak_bd, c_rest_bd, val)
         label.setStyleSheet(
             f"background-color: {bg.name()}; color: {fg.name()}; "
-            f"border: 1px solid {bd.name()}; border-radius: 16px; padding: 5px 14px 5px 12px; font-size: 8.8pt; font-weight: 500;"
+            f"border: 1px solid {bd.name()}; border-radius: 15px; padding: 5px 14px 5px 12px; font-size: 8.4pt; font-weight: 400;"
         )
 
     def _done() -> None:
@@ -201,16 +201,16 @@ def pulse_status_pill(
 
 
 class SoftInputFocusAnimator(QObject):
-    """为 Soft UI 输入框（QLineEdit / QComboBox / QSpinBox）提供 300ms 雾灰→云白 + 柔光靛蓝外环过渡。"""
+    """Parameter Input 聚焦动效：纸面底 + 1.5px 检测蓝 #267dff 外环（150ms 精准过渡，不改变盒尺寸）。"""
 
     def __init__(
         self,
         widget: QWidget,
         *,
-        rest_bg: str = "#f4f7fb",
-        focus_bg: str = "#ffffff",
+        rest_bg: str = "#fafaf8",
+        focus_bg: str = "#fafaf8",
         radius: int = 12,
-        padding: str = "4px 12px",
+        padding: str = "5px 12px",
     ):
         super().__init__(widget)
         self._widget = widget
@@ -220,37 +220,25 @@ class SoftInputFocusAnimator(QObject):
         self._padding = padding
         self._t = 0.0
         self._anim = QVariantAnimation(self)
-        self._anim.setDuration(DURATION_STANDARD)
-        self._anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._anim.setDuration(DURATION_FAST)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._apply)
         widget.installEventFilter(self)
 
     def _apply(self, val: float) -> None:
-        from .theme import is_dark_theme, theme_tokens
+        from .theme import theme_tokens
 
         t = max(0.0, min(1.0, float(val)))
         self._t = t
         if t <= 0.001:
             self._widget.setStyleSheet("")
             return
-        if is_dark_theme():
-            tok = theme_tokens("dark")
-            rest_c = QColor(tok["cloud"] if self._rest_bg.name().lower() == "#ffffff" else tok["input_bg"])
-            focus_c = QColor(tok["cloud"])
-            bg = blend_color(rest_c, focus_c, t)
-            ring_alpha = int(round(205 * t))
-            self._widget.setStyleSheet(
-                f"background-color: {bg.name()}; "
-                f"border: 1.5px solid rgba(129, 140, 248, {ring_alpha}); "
-                f"border-radius: {self._radius}px; "
-                f"padding: {self._padding};"
-            )
-            return
-        bg = blend_color(self._rest_bg, self._focus_bg, t)
-        ring_alpha = int(round(180 * t))
+        tok = theme_tokens()
+        bg = tok["cloud"]
+        ring_alpha = int(round(235 * t))
         self._widget.setStyleSheet(
-            f"background-color: {bg.name()}; "
-            f"border: 1.5px solid rgba(99, 102, 241, {ring_alpha}); "
+            f"background-color: {bg}; "
+            f"border: 1.5px solid rgba(38, 125, 255, {ring_alpha}); "
             f"border-radius: {self._radius}px; "
             f"padding: {self._padding};"
         )
@@ -314,8 +302,8 @@ class SmoothProgressBar(QProgressBar):
     def __init__(
         self,
         *,
-        fill_color: str = "#6366f1",
-        track_color: str = "#f1f5f9",
+        fill_color: str = "#2152e7",
+        track_color: str = "#e4e5e0",
         parent=None,
     ):
         super().__init__(parent)
