@@ -70,16 +70,31 @@ def profile_dataframe(df: pd.DataFrame, alpha: float = 0.05) -> list[dict]:
             profiles.append(info)
             continue
 
-        numeric = pd.to_numeric(series, errors="coerce")
-        valid_num = numeric.dropna().to_numpy(dtype=float)
-        valid_num = valid_num[np.isfinite(valid_num)]
+        if pd.api.types.is_bool_dtype(series):
+            valid_num = np.empty(0, dtype=float)
+            had_inf = False
+        elif pd.api.types.is_numeric_dtype(series):
+            raw_arr = series.to_numpy(dtype=float, copy=False)
+            finite_mask = np.isfinite(raw_arr)
+            had_inf = bool(np.isinf(raw_arr).any())
+            valid_num = raw_arr[finite_mask] if not finite_mask.all() else raw_arr
+        else:
+            raw_arr = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
+            finite_mask = np.isfinite(raw_arr)
+            had_inf = bool(np.isinf(raw_arr).any())
+            valid_num = raw_arr[finite_mask]
         is_numeric = valid_num.size > 0 and (non_null == 0 or valid_num.size >= non_null * 0.5)
 
         if is_numeric:
             info["is_numeric"] = True
             n_val = int(valid_num.size)
-            unique_vals = np.unique(np.round(valid_num, 9))
-            n_unique = int(unique_vals.size)
+            raw_unique = int(info["n_unique"])
+            if raw_unique <= 10 or had_inf or not pd.api.types.is_numeric_dtype(series):
+                unique_vals = np.unique(np.round(valid_num, 9))
+                n_unique = int(unique_vals.size)
+            else:
+                unique_vals = None
+                n_unique = raw_unique
             info["n_unique"] = n_unique
             info["mean"] = round(float(np.mean(valid_num)), 6)
             info["std"] = round(float(np.std(valid_num, ddof=1)), 6) if n_val >= 2 else 0.0
@@ -87,12 +102,12 @@ def profile_dataframe(df: pd.DataFrame, alpha: float = 0.05) -> list[dict]:
             info["min"] = round(float(np.min(valid_num)), 6)
             info["max"] = round(float(np.max(valid_num)), 6)
 
-            # 判断是否为序号/ID 列
+            # 判断是否为序号/ID 列（先判断等步长差分，非序列数值 O(1) 短路）
             is_int_seq = (
                 n_val >= 5
                 and n_unique == n_val
-                and np.all(np.isclose(valid_num, np.round(valid_num)))
                 and bool(np.all(np.diff(valid_num) == 1))
+                and bool(np.all(np.isclose(valid_num, np.round(valid_num))))
             )
             if _ID_NAME_RE.match(name.strip()) or is_int_seq:
                 info["kind"] = "id_like"
@@ -103,7 +118,7 @@ def profile_dataframe(df: pd.DataFrame, alpha: float = 0.05) -> list[dict]:
             # 判断是否为 2 水平（或含中心点的 3 水平）DOE 因子候选
             if n_unique == 2:
                 info["is_two_level"] = True
-            elif n_unique == 3:
+            elif n_unique == 3 and unique_vals is not None:
                 low, mid, high = float(unique_vals[0]), float(unique_vals[1]), float(unique_vals[2])
                 if abs(mid - (low + high) / 2.0) <= max(abs(high - low) * 1e-6, 1e-9):
                     info["is_two_level"] = True

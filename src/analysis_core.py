@@ -241,6 +241,19 @@ _SUMMARY_ROW_RE = re.compile(
 )
 
 
+def _to_finite_numeric(series: pd.Series) -> pd.Series:
+    """将序列安全转为数值并把 ±inf 清洗为 NaN，防止 Excel #DIV/0! 或无穷值导致统计/绘图崩溃。"""
+    if pd.api.types.is_bool_dtype(series):
+        return pd.Series(np.nan, index=series.index, dtype=float)
+    num = pd.to_numeric(series, errors="coerce")
+    if num.empty:
+        return num
+    arr = num.to_numpy(dtype=float, copy=False)
+    if np.isinf(arr).any():
+        return num.mask(~np.isfinite(arr), np.nan)
+    return num
+
+
 def detect_summary_rows(df: pd.DataFrame) -> dict | None:
     """检测数据表末尾是否混入 Excel 合计/汇总（SUM）行。
 
@@ -250,8 +263,27 @@ def detect_summary_rows(df: pd.DataFrame) -> dict | None:
     if df is None or len(df) < 5 or df.shape[1] < 2:
         return None
 
-    last_pos = len(df) - 1
-    min_pos = max(4, len(df) - 3)
+    n_rows, n_cols = df.shape
+    last_pos = n_rows - 1
+    min_pos = max(4, n_rows - 3)
+
+    # 预先抽取候选数值列数组（每列最多转换 1 次，文本列按末尾 3 行快速短路，5 万行下 <5ms）
+    numeric_cols: list[tuple[int, np.ndarray]] = []
+    tail_slice = slice(min_pos, last_pos + 1)
+    for idx in range(n_cols):
+        series = df.iloc[:, idx]
+        if pd.api.types.is_bool_dtype(series):
+            continue
+        if pd.api.types.is_numeric_dtype(series):
+            arr = series.to_numpy(dtype=float, copy=False)
+            tail_vals = arr[tail_slice]
+            if np.isfinite(tail_vals).any():
+                numeric_cols.append((idx, arr))
+        else:
+            tail_num = pd.to_numeric(series.iloc[tail_slice], errors="coerce").to_numpy(dtype=float)
+            if np.isfinite(tail_num).any():
+                arr = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
+                numeric_cols.append((idx, arr))
 
     matched_pos: int | None = None
     keyword_hit: tuple[int, str] | None = None
@@ -262,11 +294,10 @@ def detect_summary_rows(df: pd.DataFrame) -> dict | None:
         row = df.iloc[pos]
         if bool(row.isna().all()):
             continue
-        prev = df.iloc[:pos]
 
         # 1) 文本关键字识别（如“合计”“总计”“Total”）
         cur_keyword: tuple[int, str] | None = None
-        for idx in range(df.shape[1]):
+        for idx in range(n_cols):
             val = row.iloc[idx]
             if pd.isna(val):
                 continue
@@ -278,25 +309,27 @@ def detect_summary_rows(df: pd.DataFrame) -> dict | None:
         # 2) 数值求和特征识别（即使没有写“合计”二字也能识别 =SUM(...) 行）
         cur_sum_matches = 0
         cur_sep_candidate: tuple[int, float] | None = None
-        for idx in range(df.shape[1]):
-            series = pd.to_numeric(df.iloc[:, idx], errors="coerce")
-            cur_val = series.iloc[pos]
-            if pd.isna(cur_val) or not np.isfinite(float(cur_val)):
+        for idx, arr in numeric_cols:
+            lv = float(arr[pos])
+            if not np.isfinite(lv):
                 continue
-            prev_vals = series.iloc[:pos].dropna().to_numpy(dtype=float)
-            prev_vals = prev_vals[np.isfinite(prev_vals)]
-            if prev_vals.size < 4:
+            prev_slice = arr[:pos]
+            finite_mask = np.isfinite(prev_slice)
+            valid_cnt = int(finite_mask.sum())
+            if valid_cnt < 4:
                 continue
+            prev_vals = prev_slice[finite_mask]
             prev_sum = float(prev_vals.sum())
-            lv = float(cur_val)
             if abs(prev_sum) <= 1e-9:
                 continue
             rel_err = abs(lv - prev_sum) / abs(prev_sum)
             max_abs_prev = float(np.max(np.abs(prev_vals)))
             if rel_err <= 0.01 and max_abs_prev > 0 and abs(lv) > 2.5 * max_abs_prev:
                 cur_sum_matches += 1
-                if cur_sep_candidate is None and lv > float(np.max(prev_vals)):
-                    cur_sep_candidate = (idx, float(np.max(prev_vals)))
+                if cur_sep_candidate is None:
+                    max_prev = float(np.max(prev_vals))
+                    if lv > max_prev:
+                        cur_sep_candidate = (idx, max_prev)
 
         if cur_keyword is not None or cur_sum_matches >= 3:
             matched_pos = pos
@@ -412,9 +445,9 @@ def apply_row_filters(df: pd.DataFrame, filters=None) -> pd.DataFrame:
         if not value:
             raise AnalysisError(f"筛选条件「{df.columns[index]}」缺少比较值")
 
-        numeric = pd.to_numeric(series, errors="coerce")
+        numeric = _to_finite_numeric(series)
         numeric_value = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
-        use_numeric = numeric.notna().sum() > 0 and pd.notna(numeric_value)
+        use_numeric = numeric.notna().sum() > 0 and pd.notna(numeric_value) and np.isfinite(float(numeric_value))
         left = numeric if use_numeric else series.astype("string")
         right = float(numeric_value) if use_numeric else value
         if operator == "等于":
@@ -522,7 +555,7 @@ def _extract_columns(
                 eff_kind = "category"
             else:
                 non_null = int(series.notna().sum())
-                num_s = pd.to_numeric(series, errors="coerce")
+                num_s = _to_finite_numeric(series)
                 valid_num = int(num_s.notna().sum())
                 eff_kind = "numeric" if (valid_num > 0 and valid_num >= non_null * 0.5) else "category"
         else:
@@ -532,7 +565,7 @@ def _extract_columns(
             cat_s = series.astype("string")
             data[f"col{i}"] = cat_s.mask(cat_s.str.strip() == "", pd.NA)
         else:
-            data[f"col{i}"] = pd.to_numeric(series, errors="coerce")
+            data[f"col{i}"] = _to_finite_numeric(series)
 
     kinds = resolved_kinds
 

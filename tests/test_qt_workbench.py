@@ -1257,6 +1257,65 @@ class TestQtWorkbench(unittest.TestCase):
         finally:
             set_theme_mode(orig_theme)
 
+    def test_inf_sanitization_column_profile_and_rank_deficient_regression_no_warnings(self):
+        import warnings
+        import numpy as np
+        from src import explorer
+        from src.ui import ColumnProfileDialog
+
+        df = pd.DataFrame(
+            {
+                "全空": [np.nan] * 10,
+                "含无穷": [1.0, 2.0, np.inf, -np.inf, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
+                "共线副本": [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0],
+                "响应Y": [3.1, 5.0, 7.2, 9.1, 11.2, 13.0, 15.1, 17.3, 19.0, 21.2],
+            }
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            window = QtWorkbench()
+            window.df = df
+            window.scope_df = df.copy()
+            window.update_scope_view()
+
+            # 含 ±inf 与全空列打开单列体检均不崩溃，且不产生 RuntimeWarning
+            for col_i in (0, 1):
+                dlg = window.open_column_profile(col_i, exec_dialog=False)
+                self.assertIsInstance(dlg, ColumnProfileDialog)
+                self.assertFalse(dlg.grab().isNull())
+                dlg.close()
+
+            with tempfile.TemporaryDirectory() as tmp:
+                # 含 ±inf 列的单变量分析与独立图表均安全剔除无穷值（使用纯 Python 引擎避免拉起 Minitab COM）
+                orig_engine = os.environ.get("WORKBENCH_ENGINE_MODE")
+                os.environ["WORKBENCH_ENGINE_MODE"] = "python"
+                try:
+                    norm_res = core.run_analysis(
+                        file="inf.csv", sheet="CSV", columns=[1], method="正态性检验",
+                        out_root=tmp, dataframe=df,
+                    )
+                finally:
+                    if orig_engine is None:
+                        os.environ.pop("WORKBENCH_ENGINE_MODE", None)
+                    else:
+                        os.environ["WORKBENCH_ENGINE_MODE"] = orig_engine
+                self.assertEqual(norm_res["input"]["n"], 8)
+
+                chart_out = explorer.render_standalone_chart(df, {"id": "histogram_fit", "config": {"target": 1}}, tmp)
+                self.assertIsNotNone(chart_out)
+
+                # 完全共线（秩亏）多元回归应显式给出共线性诊断且不抛出 SingularMatrixWarning
+                mr_res = core.run_analysis(
+                    file="inf.csv", sheet="CSV", columns=[1, 2, 3], method="多元线性回归",
+                    out_root=tmp, dataframe=df,
+                )
+                self.assertIn("共线性诊断", mr_res["metrics"])
+                self.assertIn("完全线性相关", mr_res["conclusion"])
+            window.close()
+
+        bad_warnings = [w for w in caught if w.category.__name__ in {"RuntimeWarning", "SingularMatrixWarning"}]
+        self.assertEqual(bad_warnings, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Mapping
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -304,7 +305,12 @@ def run_multiple_regression(bridge, columns: Mapping[str, np.ndarray], ctx: dict
     alpha = float(ctx.get("alpha", 0.05))
     x_mat = np.column_stack(term_arrays)
     exog = sm.add_constant(x_mat, has_constant="add")
-    model = sm.OLS(y, exog).fit()
+    design_rank = int(np.linalg.matrix_rank(exog))
+    is_rank_deficient = design_rank < exog.shape[1]
+    with warnings.catch_warnings():
+        if is_rank_deficient:
+            warnings.simplefilter("ignore")
+        model = sm.OLS(y, exog).fit()
 
     params = np.asarray(model.params, dtype=float)
     bse = np.asarray(model.bse, dtype=float)
@@ -439,6 +445,8 @@ def run_multiple_regression(bridge, columns: Mapping[str, np.ndarray], ctx: dict
         metrics["分类基准水平"] = baselines_list
     if dropped_const:
         metrics["剔除常数列"] = dropped_const
+    if is_rank_deficient:
+        metrics["共线性诊断"] = f"设计矩阵秩亏（秩 {design_rank}/{exog.shape[1]}），存在完全共线性"
 
     tables = [
         {
@@ -488,7 +496,12 @@ def run_multiple_regression(bridge, columns: Mapping[str, np.ndarray], ctx: dict
         )
     if baselines_list:
         conclusion += f" 分类因子以 {'、'.join(baselines_list)} 为基准水平进行虚拟变量编码。"
-    if max_vif >= 10.0:
+    if is_rank_deficient:
+        conclusion += (
+            f" 警告：自变量矩阵存在完全线性相关（秩 {design_rank}/{exog.shape[1]}），"
+            "部分回归系数估计不唯一，建议移除完全共线的冗余变量后重新拟合。"
+        )
+    elif max_vif >= 10.0:
         high_vif_cols = "、".join(it["name"] for it in coef_items if it["vif"] >= 10.0)
         conclusion += f" 注意：{high_vif_cols} 的方差膨胀因子 VIF ≥ 10（最大 {max_vif:.1f}），存在严重多重共线性。"
     elif max_vif >= 5.0:

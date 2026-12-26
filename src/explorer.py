@@ -64,12 +64,27 @@ def _benjamini_hochberg(p_values: list[float]) -> list[float]:
     return [float(v) for v in out]
 
 
+def _finite_numeric_series(series: pd.Series) -> pd.Series:
+    num = pd.to_numeric(series, errors="coerce")
+    if num.empty:
+        return num
+    arr = num.to_numpy(dtype=float, copy=False)
+    if np.isinf(arr).any():
+        return num.mask(~np.isfinite(arr), np.nan)
+    return num
+
+
+def _finite_numeric_array(series: pd.Series) -> np.ndarray:
+    arr = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
+    return arr[np.isfinite(arr)]
+
+
 def _extract_groups(
     df: pd.DataFrame, target_idx: int, group_idx: int
 ) -> tuple[str, str, dict[str, np.ndarray]]:
     y_name = str(df.columns[target_idx])
     g_name = str(df.columns[group_idx])
-    y_num = pd.to_numeric(df.iloc[:, target_idx], errors="coerce")
+    y_num = _finite_numeric_series(df.iloc[:, target_idx])
     g_raw = df.iloc[:, group_idx].astype("string")
     valid = y_num.notna() & g_raw.notna()
     y_vals = y_num[valid].to_numpy(dtype=float)
@@ -94,7 +109,7 @@ def screen_factors(
     """多因子关键原因筛查（Y vs 多个数值/分类 X）。"""
     target_idx = core._resolve_column(df, target_col)
     target_name = clean_label(df.columns[target_idx]) or str(df.columns[target_idx])
-    y_series = pd.to_numeric(df.iloc[:, target_idx], errors="coerce")
+    y_series = _finite_numeric_series(df.iloc[:, target_idx])
     if int(y_series.notna().sum()) < 4:
         raise core.AnalysisError(f"目标列「{target_name}」有效数值少于 4 个，无法进行因子筛查")
 
@@ -339,7 +354,7 @@ def render_standalone_chart(
 
     if chart_id == "histogram_fit":
         idx = cfg["target"]
-        vals = pd.to_numeric(df.iloc[:, idx], errors="coerce").dropna().to_numpy(dtype=float)
+        vals = _finite_numeric_array(df.iloc[:, idx])
         if vals.size < 2:
             return None
         return charts_module.histogram_fit_figure(
@@ -350,7 +365,7 @@ def render_standalone_chart(
 
     if chart_id == "run_chart":
         idx = cfg["target"]
-        vals = pd.to_numeric(df.iloc[:, idx], errors="coerce").dropna().to_numpy(dtype=float)
+        vals = _finite_numeric_array(df.iloc[:, idx])
         if vals.size < 2:
             return None
         return charts_module.run_chart_figure(
@@ -361,7 +376,7 @@ def render_standalone_chart(
 
     if chart_id == "qq_plot":
         idx = cfg["target"]
-        vals = pd.to_numeric(df.iloc[:, idx], errors="coerce").dropna().to_numpy(dtype=float)
+        vals = _finite_numeric_array(df.iloc[:, idx])
         if vals.size < 3:
             return None
         return charts_module.qq_plot_figure(
@@ -372,7 +387,7 @@ def render_standalone_chart(
 
     if chart_id == "sixpack":
         idx = cfg["target"]
-        vals = pd.to_numeric(df.iloc[:, idx], errors="coerce").dropna().to_numpy(dtype=float)
+        vals = _finite_numeric_array(df.iloc[:, idx])
         if vals.size < 4:
             return None
         return charts_module.sixpack_figure(
@@ -416,8 +431,8 @@ def render_standalone_chart(
 
     if chart_id == "two_group_boxplot":
         x_idx, y_idx = cfg["x"], cfg["y"]
-        a = pd.to_numeric(df.iloc[:, x_idx], errors="coerce").dropna().to_numpy(dtype=float)
-        b = pd.to_numeric(df.iloc[:, y_idx], errors="coerce").dropna().to_numpy(dtype=float)
+        a = _finite_numeric_array(df.iloc[:, x_idx])
+        b = _finite_numeric_array(df.iloc[:, y_idx])
         if a.size < 2 or b.size < 2:
             return None
         res = scipy_stats.ttest_ind(a, b, equal_var=False)
@@ -463,8 +478,8 @@ def render_standalone_chart(
     if chart_id == "grouped_scatter":
         x_idx, y_idx = cfg["x"], cfg["y"]
         g_idx = cfg.get("group")
-        sx = pd.to_numeric(df.iloc[:, x_idx], errors="coerce")
-        sy = pd.to_numeric(df.iloc[:, y_idx], errors="coerce")
+        sx = _finite_numeric_series(df.iloc[:, x_idx])
+        sy = _finite_numeric_series(df.iloc[:, y_idx])
         mask = sx.notna() & sy.notna()
         group_vals = None
         group_name = None
@@ -517,7 +532,7 @@ def render_standalone_chart(
             while key in num_data:
                 key = f"{base} #{suffix}"
                 suffix += 1
-            num_data[key] = pd.to_numeric(df.iloc[:, i], errors="coerce")
+            num_data[key] = _finite_numeric_series(df.iloc[:, i])
         corr_df = pd.DataFrame(num_data).corr(method="pearson")
         if corr_df.shape[0] < 2:
             return None

@@ -1050,15 +1050,17 @@ class _MiniHistogramWidget(QWidget):
     def __init__(self, values: np.ndarray, *, mean_val: float, median_val: float, parent=None):
         super().__init__(parent)
         self.setMinimumHeight(148)
-        self._values = values
+        finite_vals = np.asarray(values, dtype=float)
+        finite_vals = finite_vals[np.isfinite(finite_vals)]
+        self._values = finite_vals
         self._mean = float(mean_val)
         self._median = float(median_val)
-        n = len(values)
+        n = len(finite_vals)
         bins = max(6, min(16, int(round(np.sqrt(max(n, 1))))))
-        if n > 0 and float(np.nanmax(values)) > float(np.nanmin(values)):
-            counts, edges = np.histogram(values, bins=bins)
+        if n > 0 and float(np.max(finite_vals)) > float(np.min(finite_vals)):
+            counts, edges = np.histogram(finite_vals, bins=bins)
         elif n > 0:
-            v = float(values[0])
+            v = float(finite_vals[0])
             counts, edges = np.array([n]), np.array([v - 0.5, v + 0.5])
         else:
             counts, edges = np.array([]), np.array([])
@@ -1252,9 +1254,12 @@ class ColumnProfileDialog(QDialog):
         miss_pct = (n_miss / max(1, n_total)) * 100.0
         n_unique = int(series.dropna().nunique())
 
-        num_series = pd.to_numeric(series, errors="coerce").dropna()
+        raw_num = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
+        inf_count = int(np.isinf(raw_num).sum())
+        finite_vals = raw_num[np.isfinite(raw_num)]
+        num_series = pd.Series(finite_vals, dtype=float)
         is_numeric = bool(prof.get("is_numeric")) if "is_numeric" in prof else (
-            len(num_series) > 0 and (n_valid == 0 or len(num_series) >= n_valid * 0.5)
+            len(finite_vals) > 0 and (n_valid == 0 or len(finite_vals) >= n_valid * 0.5)
         )
         kind = str(prof.get("kind") or ("numeric" if is_numeric else "category"))
         kind_label = {"numeric": "数值列", "category": "分类列", "id": "序号 / ID 列", "constant": "常量列"}.get(
@@ -1279,12 +1284,15 @@ class ColumnProfileDialog(QDialog):
 
         badge_row = QHBoxLayout()
         badge_row.setSpacing(6)
-        for text in (
+        badge_texts = [
             kind_label,
             f"有效 {n_valid:,}",
             f"缺失 {miss_pct:.1f}%",
             f"唯一值 {n_unique:,}",
-        ):
+        ]
+        if inf_count > 0:
+            badge_texts.append(f"无穷值 {inf_count:,}")
+        for text in badge_texts:
             pill = QLabel(text)
             pill.setObjectName("formatPill")
             badge_row.addWidget(pill)
